@@ -1,5 +1,5 @@
-"""هندلرهای پیام‌ها و دکمه‌های ربات روباه مارکت (فاز ۱ تا ۴)."""
+"""هندلرهای پیام‌ها و دکمه‌های ربات روباه مارکت (فاز ۱ تا ۵)."""
 
-from . import admin, admin_products, admin_settings, order, user
+from . import admin, admin_extras, admin_products, admin_settings, order, user, wallet
 
-__all__ = ["admin", "admin_products", "admin_settings", "order", "user"]
+__all__ = ["admin", "admin_extras", "admin_products", "admin_settings", "order", "user", "wallet"]

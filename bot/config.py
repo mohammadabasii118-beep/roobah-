@@ -27,6 +27,8 @@ class Config:
     proxy_url: str | None
     db_path: Path
     log_file: Path
+    backup_interval_hours: int
+    force_join_channel: str
     shop_name: str
     support_username: str
     fragment_api_url: str
@@ -35,7 +37,6 @@ class Config:
 
 
 def _parse_admin_ids(raw_value: str) -> frozenset[int]:
-    """تبدیل رشته شناسه‌های ادمین (جداشده با کاما) به مجموعه اعداد صحیح."""
     admin_ids: set[int] = set()
     for part in raw_value.split(","):
         cleaned = part.strip()
@@ -49,7 +50,6 @@ def _parse_admin_ids(raw_value: str) -> frozenset[int]:
 
 
 def _parse_proxy_url(raw_value: str) -> str | None:
-    """اعتبارسنجی اختیاری آدرس پروکسی SOCKS5 یا HTTP."""
     cleaned = raw_value.strip()
     if not cleaned:
         return None
@@ -64,7 +64,6 @@ def _parse_proxy_url(raw_value: str) -> str | None:
 
 
 def _parse_bool(raw_value: str, default: bool = True) -> bool:
-    """تبدیل مقدار متنی True/False در فایل .env به بولین."""
     cleaned = raw_value.strip().lower()
     if not cleaned:
         return default
@@ -75,8 +74,14 @@ def _parse_bool(raw_value: str, default: bool = True) -> bool:
     return default
 
 
+def _parse_positive_int(raw_value: str, default: int) -> int:
+    cleaned = raw_value.strip()
+    if cleaned.isdigit() and int(cleaned) > 0:
+        return int(cleaned)
+    return default
+
+
 def mask_proxy_url(proxy_url: str) -> str:
-    """مخفی کردن نام کاربری و رمز عبور پروکسی هنگام ثبت در لاگ."""
     parsed = urlparse(proxy_url)
     host = parsed.hostname or "unknown"
     port = f":{parsed.port}" if parsed.port else ""
@@ -86,7 +91,6 @@ def mask_proxy_url(proxy_url: str) -> str:
 
 
 def load_config(env_path: Path | None = None) -> Config:
-    """بارگذاری و اعتبارسنجی تنظیمات از فایل .env."""
     load_dotenv(dotenv_path=env_path or (BASE_DIR / ".env"))
 
     bot_token = os.getenv("BOT_TOKEN", "").strip()
@@ -122,6 +126,9 @@ def load_config(env_path: Path | None = None) -> Config:
     if not log_file.is_absolute():
         log_file = BASE_DIR / log_file
 
+    backup_interval_hours = _parse_positive_int(os.getenv("BACKUP_INTERVAL_HOURS", "24"), default=24)
+    force_join_channel = os.getenv("FORCE_JOIN_CHANNEL", "").strip()
+
     shop_name = os.getenv("SHOP_NAME", "روباه مارکت").strip() or "روباه مارکت"
     support_username = os.getenv("SUPPORT_USERNAME", "@roobah_support").strip() or "@roobah_support"
 
@@ -137,6 +144,8 @@ def load_config(env_path: Path | None = None) -> Config:
         proxy_url=proxy_url,
         db_path=db_path,
         log_file=log_file,
+        backup_interval_hours=backup_interval_hours,
+        force_join_channel=force_join_channel,
         shop_name=shop_name,
         support_username=support_username,
         fragment_api_url=fragment_api_url,

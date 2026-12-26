@@ -185,6 +185,9 @@ async def _execute_fragment_delivery(
     return True, f"✅ سفارش #{order_num} به‌صورت خودکار انجام شد{dry_note}.\nکد پیگیری: {tx_hash}"
 
 
+execute_fragment_delivery = _execute_fragment_delivery
+
+
 async def _finalize_manual_approval(
     bot: Bot,
     db: Database,

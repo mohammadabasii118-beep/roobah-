@@ -10,6 +10,8 @@ from .models import (
     Product,
     ProductType,
     StockItem,
+    TopUpRequest,
+    TopUpStatus,
     User,
 )
 
@@ -23,6 +25,8 @@ __all__ = [
     "Product",
     "ProductType",
     "StockItem",
+    "TopUpRequest",
+    "TopUpStatus",
     "User",
     "round_to_thousand",
 ]

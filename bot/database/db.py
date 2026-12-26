@@ -1,12 +1,4 @@
-"""مخزن داده ناهمزمان (Async Repository) روی SQLite با aiosqlite — فاز ۱ تا ۴.
-
-شامل:
-- مدیریت کاربران، دسته‌بندی‌ها و محصولات
-- تنظیمات نرخ ارز (USD/TON) و درصد سود با محاسبه خودکار قیمت (گردشده به ۱,۰۰۰ تومان)
-- مدیریت کدهای تخفیف با افزایش اتمیک شمارنده هنگام ارسال فیش
-- سیستم انبار خودکار (product_stock) با قفل و تحویل اتمیک (تراکنش BEGIN IMMEDIATE)
-- مهاجرت خودکار و بدون از دست دادن داده از دیتابیس‌های فازهای قبل
-"""
+"""مخزن داده ناهمزمان (Async Repository) روی SQLite با aiosqlite — فاز ۱ تا ۵."""
 
 from __future__ import annotations
 
@@ -16,6 +8,8 @@ from typing import Any
 
 import aiosqlite
 
+from utils.buttons import dump_buttons_to_json, load_buttons_from_json
+
 from .models import (
     Category,
     DeliveryMode,
@@ -24,7 +18,8 @@ from .models import (
     OrderStatus,
     Product,
     ProductType,
-    StockItem,
+    TopUpRequest,
+    TopUpStatus,
     User,
 )
 
@@ -34,6 +29,12 @@ DEFAULT_SETTINGS: dict[str, str] = {
     "usd_rate_toman": "90000",
     "ton_rate_toman": "480000",
     "profit_margin_percent": "10",
+    "force_join_enabled": "0",
+    "force_join_channel": "",
+    "force_join_link": "",
+    "referral_enabled": "1",
+    "referral_reward_toman": "20000",
+    "buttons_config": "",
 }
 
 SCHEMA_SQL = """
@@ -42,6 +43,7 @@ CREATE TABLE IF NOT EXISTS users (
     username    TEXT,
     full_name   TEXT    NOT NULL,
     balance     INTEGER NOT NULL DEFAULT 0,
+    referred_by INTEGER,
     joined_at   TEXT    NOT NULL DEFAULT (strftime('%Y-%m-%d %H:%M:%S', 'now'))
 );
 
@@ -113,13 +115,31 @@ CREATE TABLE IF NOT EXISTS product_stock (
     FOREIGN KEY (order_id)   REFERENCES orders(id)   ON DELETE SET NULL
 );
 
+CREATE TABLE IF NOT EXISTS topup_requests (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id         INTEGER NOT NULL,
+    amount_toman    INTEGER NOT NULL CHECK (amount_toman > 0),
+    receipt_file_id TEXT,
+    status          TEXT    NOT NULL DEFAULT 'pending' CHECK (
+                        status IN ('pending', 'approved', 'rejected')
+                    ),
+    admin_note      TEXT,
+    created_at      TEXT    NOT NULL DEFAULT (strftime('%Y-%m-%d %H:%M:%S', 'now')),
+    updated_at      TEXT,
+    FOREIGN KEY (user_id) REFERENCES users(user_id) ON DELETE CASCADE
+);
+
 CREATE INDEX IF NOT EXISTS idx_products_category_id ON products(category_id);
 CREATE INDEX IF NOT EXISTS idx_orders_user_id ON orders(user_id);
 CREATE INDEX IF NOT EXISTS idx_orders_status ON orders(status);
 CREATE INDEX IF NOT EXISTS idx_stock_product_available ON product_stock(product_id, is_sold);
+CREATE INDEX IF NOT EXISTS idx_topup_user_id ON topup_requests(user_id);
 """
 
-# مهاجرت‌های ایمن برای دیتابیس‌های ساخته‌شده در فازهای ۱ و ۲
+USER_MIGRATION_COLUMNS: tuple[tuple[str, str], ...] = (
+    ("referred_by", "INTEGER"),
+)
+
 PRODUCT_MIGRATION_COLUMNS: tuple[tuple[str, str], ...] = (
     ("base_price_usd", "REAL"),
     ("base_price_ton", "REAL"),
@@ -147,7 +167,6 @@ _ORDER_SELECT_COLUMNS = (
     "discount_code, discount_amount_toman, delivery_ref"
 )
 
-# داده‌های نمونه برای اجرای اولیه فروشگاه روباه مارکت
 SEED_DATA: list[dict[str, Any]] = [
     {
         "category": "تلگرام پرمیوم و استارز",
@@ -283,28 +302,23 @@ SEED_DATA: list[dict[str, Any]] = [
 
 
 def round_to_thousand(amount: float) -> int:
-    """گرد کردن تمیز قیمت تومانی به نزدیک‌ترین ۱,۰۰۰ تومان."""
     if amount <= 0:
         return 0
     return max(1000, int(round(amount / 1000.0) * 1000))
 
 
 class Database:
-    """کلاس مدیریت اتصال و تمام عملیات ناهمزمان دیتابیس SQLite."""
-
     def __init__(self, db_path: Path) -> None:
         self.db_path = db_path
         self._conn: aiosqlite.Connection | None = None
 
     @property
     def conn(self) -> aiosqlite.Connection:
-        """دسترسی امن به اتصال فعال دیتابیس."""
         if self._conn is None:
             raise RuntimeError("دیتابیس هنوز راه‌اندازی نشده است. ابتدا متد init() را فراخوانی کنید.")
         return self._conn
 
-    async def init(self) -> None:
-        """ایجاد پوشه و جداول، اجرای مهاجرت‌های امن و پر کردن تنظیمات/داده‌های اولیه."""
+    async def init(self, env_force_join_channel: str = "") -> None:
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._conn = await aiosqlite.connect(self.db_path, isolation_level=None)
         self._conn.row_factory = aiosqlite.Row
@@ -313,9 +327,11 @@ class Database:
         await self._conn.execute("PRAGMA journal_mode = WAL;")
         await self._conn.executescript(SCHEMA_SQL)
 
+        await self._migrate_table_columns("users", USER_MIGRATION_COLUMNS)
         await self._migrate_table_columns("products", PRODUCT_MIGRATION_COLUMNS)
         await self._migrate_table_columns("orders", ORDER_MIGRATION_COLUMNS)
-        await self._ensure_default_settings()
+        await self._ensure_default_settings(env_force_join_channel)
+        await self.sync_buttons_to_memory()
         await self.seed_if_empty()
         logger.info("دیتابیس روباه مارکت آماده شد: %s", self.db_path)
 
@@ -324,7 +340,6 @@ class Database:
         table_name: str,
         columns: tuple[tuple[str, str], ...],
     ) -> None:
-        """افزودن خودکار ستون‌های جدید بدون آسیب به داده‌های قبلی."""
         async with self.conn.execute(f"PRAGMA table_info({table_name})") as cursor:
             rows = await cursor.fetchall()
             existing = {row["name"] for row in rows}
@@ -334,23 +349,37 @@ class Database:
                 await self.conn.execute(f"ALTER TABLE {table_name} ADD COLUMN {col_name} {col_def}")
                 logger.info("مهاجرت دیتابیس: ستون %s به جدول %s اضافه شد.", col_name, table_name)
 
-    async def _ensure_default_settings(self) -> None:
-        """ثبت مقادیر پیش‌فرض نرخ ارز و درصد سود در صورت وجود نداشتن."""
+    async def _ensure_default_settings(self, env_force_join_channel: str = "") -> None:
         for key, value in DEFAULT_SETTINGS.items():
             await self.conn.execute(
                 "INSERT OR IGNORE INTO settings (key, value) VALUES (?, ?)",
                 (key, value),
             )
+        if env_force_join_channel:
+            current_ch = await self.get_setting("force_join_channel", "")
+            if not current_ch:
+                await self.set_setting("force_join_channel", env_force_join_channel)
+                await self.set_setting("force_join_enabled", "1")
+                if env_force_join_channel.startswith("@"):
+                    await self.set_setting(
+                        "force_join_link",
+                        f"https://t.me/{env_force_join_channel.lstrip('@')}",
+                    )
+
+    async def sync_buttons_to_memory(self) -> None:
+        raw_json = await self.get_setting("buttons_config", "")
+        load_buttons_from_json(raw_json)
+
+    async def save_buttons_config(self) -> None:
+        await self.set_setting("buttons_config", dump_buttons_to_json())
 
     async def close(self) -> None:
-        """بستن امن اتصال دیتابیس."""
         if self._conn is not None:
             await self._conn.close()
             self._conn = None
             logger.info("اتصال دیتابیس با موفقیت بسته شد.")
 
     async def seed_if_empty(self) -> None:
-        """درج ۳ دسته‌بندی و محصولات نمونه فقط در اولین اجرای خالی."""
         async with self.conn.execute("SELECT COUNT(*) AS cnt FROM categories") as cursor:
             row = await cursor.fetchone()
             if row and row["cnt"] > 0:
@@ -397,7 +426,7 @@ class Database:
 
         logger.info("دسته‌بندی‌ها و محصولات نمونه اولیه در دیتابیس درج شدند.")
 
-    # ---------- تنظیمات نرخ ارز و سود ----------
+    # ---------- تنظیمات عمومی، ارز، جوین اجباری و دعوت ----------
 
     @staticmethod
     def calculate_price_toman(
@@ -408,7 +437,6 @@ class Database:
         ton_rate: float,
         profit_margin_percent: float,
     ) -> int:
-        """محاسبه قیمت نهایی تومانی (گردشده به نزدیک‌ترین ۱,۰۰۰ تومان)."""
         multiplier = 1.0 + (profit_margin_percent / 100.0)
         if base_usd is not None and base_usd > 0:
             return round_to_thousand(base_usd * usd_rate * multiplier)
@@ -417,13 +445,11 @@ class Database:
         return int(fixed_toman)
 
     async def get_setting(self, key: str, default: str = "") -> str:
-        """خواندن یک تنظیم بر اساس کلید."""
         async with self.conn.execute("SELECT value FROM settings WHERE key = ?", (key,)) as cursor:
             row = await cursor.fetchone()
             return str(row["value"]) if row else default
 
     async def set_setting(self, key: str, value: str) -> None:
-        """ثبت یا به‌روزرسانی یک تنظیم."""
         await self.conn.execute(
             """
             INSERT INTO settings (key, value) VALUES (?, ?)
@@ -433,20 +459,31 @@ class Database:
         )
 
     async def get_currency_settings(self) -> dict[str, float]:
-        """دریافت نرخ دلار، نرخ تون و درصد سود فروشگاه."""
         return {
             "usd_rate_toman": float(await self.get_setting("usd_rate_toman", "90000")),
             "ton_rate_toman": float(await self.get_setting("ton_rate_toman", "480000")),
             "profit_margin_percent": float(await self.get_setting("profit_margin_percent", "10")),
         }
 
+    async def get_force_join_settings(self) -> dict[str, Any]:
+        enabled = (await self.get_setting("force_join_enabled", "0")) == "1"
+        channel = (await self.get_setting("force_join_channel", "")).strip()
+        link = (await self.get_setting("force_join_link", "")).strip()
+        if not link and channel.startswith("@"):
+            link = f"https://t.me/{channel.lstrip('@')}"
+        return {"enabled": enabled and bool(channel), "channel": channel, "link": link}
+
+    async def get_referral_settings(self) -> dict[str, Any]:
+        enabled = (await self.get_setting("referral_enabled", "1")) == "1"
+        raw_reward = await self.get_setting("referral_reward_toman", "20000")
+        reward = int(raw_reward) if raw_reward.isdigit() else 20000
+        return {"enabled": enabled, "reward_toman": reward}
+
     async def update_currency_setting_and_recalculate(self, key: str, value: float) -> int:
-        """به‌روزرسانی نرخ ارز/سود و محاسبه مجدد خودکار قیمت تمام محصولات وابسته."""
         await self.set_setting(key, str(value))
         return await self.recalculate_all_linked_prices()
 
     async def recalculate_all_linked_prices(self) -> int:
-        """بازمحاسبه قیمت تومانی تمام محصولات دلاری و تونی (گردشده به ۱,۰۰۰ تومان)."""
         rates = await self.get_currency_settings()
         async with self.conn.execute(
             """
@@ -482,7 +519,7 @@ class Database:
         logger.info("قیمت %s محصول ارزی با نرخ جدید بروزرسانی شد.", updated_count)
         return updated_count
 
-    # ---------- عملیات کاربران ----------
+    # ---------- عملیات کاربران و سیستم دعوت دوستان ----------
 
     @staticmethod
     def _row_to_user(row: aiosqlite.Row) -> User:
@@ -492,10 +529,10 @@ class Database:
             full_name=row["full_name"],
             balance=row["balance"],
             joined_at=row["joined_at"],
+            referred_by=row["referred_by"],
         )
 
     async def upsert_user(self, user_id: int, username: str | None, full_name: str) -> User:
-        """ثبت کاربر جدید یا به‌روزرسانی نام و آیدی کاربر هنگام اجرای /start."""
         await self.conn.execute(
             """
             INSERT INTO users (user_id, username, full_name)
@@ -511,20 +548,181 @@ class Database:
             raise RuntimeError(f"خطا در بازیابی اطلاعات کاربر با شناسه {user_id}")
         return user
 
+    async def register_user_with_referral(
+        self,
+        user_id: int,
+        username: str | None,
+        full_name: str,
+        referrer_id: int | None = None,
+    ) -> tuple[User, bool, int]:
+        """ثبت‌نام کاربر با بررسی اتمیک دعوت دوستان.
+
+        خروجی: (user, is_new, awarded_toman_to_referrer)
+        """
+        ref_settings = await self.get_referral_settings()
+        await self.conn.execute("BEGIN IMMEDIATE")
+        try:
+            async with self.conn.execute("SELECT user_id FROM users WHERE user_id = ?", (user_id,)) as cursor:
+                exists = await cursor.fetchone() is not None
+
+            valid_referrer: int | None = None
+            awarded = 0
+
+            if not exists and referrer_id and referrer_id != user_id:
+                async with self.conn.execute("SELECT user_id FROM users WHERE user_id = ?", (referrer_id,)) as cursor:
+                    if await cursor.fetchone() is not None:
+                        valid_referrer = referrer_id
+
+            if not exists:
+                await self.conn.execute(
+                    "INSERT INTO users (user_id, username, full_name, referred_by) VALUES (?, ?, ?, ?)",
+                    (user_id, username, full_name, valid_referrer),
+                )
+                if valid_referrer and ref_settings["enabled"] and ref_settings["reward_toman"] > 0:
+                    awarded = int(ref_settings["reward_toman"])
+                    await self.conn.execute(
+                        "UPDATE users SET balance = balance + ? WHERE user_id = ?",
+                        (awarded, valid_referrer),
+                    )
+            else:
+                await self.conn.execute(
+                    "UPDATE users SET username = ?, full_name = ? WHERE user_id = ?",
+                    (username, full_name, user_id),
+                )
+
+            await self.conn.execute("COMMIT")
+        except Exception:
+            await self.conn.execute("ROLLBACK")
+            raise
+
+        user = await self.get_user(user_id)
+        if user is None:
+            raise RuntimeError(f"خطا در بازیابی کاربر {user_id}")
+        return user, (not exists), awarded
+
     async def get_user(self, user_id: int) -> User | None:
-        """دریافت اطلاعات یک کاربر بر اساس شناسه عددی تلگرام."""
         async with self.conn.execute(
-            "SELECT user_id, username, full_name, balance, joined_at FROM users WHERE user_id = ?",
+            "SELECT user_id, username, full_name, balance, referred_by, joined_at FROM users WHERE user_id = ?",
             (user_id,),
         ) as cursor:
             row = await cursor.fetchone()
             return self._row_to_user(row) if row else None
 
+    async def get_referral_count(self, user_id: int) -> int:
+        async with self.conn.execute(
+            "SELECT COUNT(*) AS cnt FROM users WHERE referred_by = ?",
+            (user_id,),
+        ) as cursor:
+            row = await cursor.fetchone()
+            return int(row["cnt"]) if row else 0
+
     async def get_all_user_ids(self) -> list[int]:
-        """دریافت شناسه عددی تمام کاربران ثبت‌شده (برای ارسال پیام همگانی)."""
         async with self.conn.execute("SELECT user_id FROM users ORDER BY joined_at ASC") as cursor:
             rows = await cursor.fetchall()
             return [int(r["user_id"]) for r in rows]
+
+    # ---------- عملیات شارژ کیف پول ----------
+
+    @staticmethod
+    def _row_to_topup(row: aiosqlite.Row) -> TopUpRequest:
+        return TopUpRequest(
+            id=int(row["id"]),
+            user_id=int(row["user_id"]),
+            amount_toman=int(row["amount_toman"]),
+            receipt_file_id=row["receipt_file_id"],
+            status=TopUpStatus(row["status"]),
+            admin_note=row["admin_note"],
+            created_at=row["created_at"],
+            updated_at=row["updated_at"],
+        )
+
+    async def create_topup_request(
+        self,
+        user_id: int,
+        amount_toman: int,
+        receipt_file_id: str,
+    ) -> TopUpRequest:
+        cursor = await self.conn.execute(
+            """
+            INSERT INTO topup_requests (user_id, amount_toman, receipt_file_id, status)
+            VALUES (?, ?, ?, ?)
+            """,
+            (user_id, int(amount_toman), receipt_file_id, TopUpStatus.PENDING.value),
+        )
+        req = await self.get_topup_request(int(cursor.lastrowid))
+        if req is None:
+            raise RuntimeError("خطا در ثبت درخواست شارژ کیف پول.")
+        return req
+
+    async def get_topup_request(self, request_id: int) -> TopUpRequest | None:
+        async with self.conn.execute(
+            """
+            SELECT id, user_id, amount_toman, receipt_file_id, status, admin_note, created_at, updated_at
+            FROM topup_requests WHERE id = ?
+            """,
+            (request_id,),
+        ) as cursor:
+            row = await cursor.fetchone()
+            return self._row_to_topup(row) if row else None
+
+    async def approve_topup_request(self, request_id: int, admin_name: str) -> tuple[bool, TopUpRequest | None, int]:
+        """تأیید اتمیک شارژ کیف پول و افزایش موجودی مشتری."""
+        await self.conn.execute("BEGIN IMMEDIATE")
+        try:
+            async with self.conn.execute(
+                "SELECT id, user_id, amount_toman, status FROM topup_requests WHERE id = ?",
+                (request_id,),
+            ) as cursor:
+                row = await cursor.fetchone()
+            if row is None or row["status"] != TopUpStatus.PENDING.value:
+                await self.conn.execute("ROLLBACK")
+                return False, None, 0
+
+            user_id = int(row["user_id"])
+            amount = int(row["amount_toman"])
+
+            await self.conn.execute(
+                """
+                UPDATE topup_requests
+                SET status = ?, admin_note = ?, updated_at = strftime('%Y-%m-%d %H:%M:%S', 'now')
+                WHERE id = ? AND status = ?
+                """,
+                (TopUpStatus.APPROVED.value, f"تأیید شده توسط {admin_name}", request_id, TopUpStatus.PENDING.value),
+            )
+            await self.conn.execute(
+                "UPDATE users SET balance = balance + ? WHERE user_id = ?",
+                (amount, user_id),
+            )
+            async with self.conn.execute("SELECT balance FROM users WHERE user_id = ?", (user_id,)) as cursor:
+                bal_row = await cursor.fetchone()
+                new_balance = int(bal_row["balance"]) if bal_row else 0
+
+            await self.conn.execute("COMMIT")
+        except Exception:
+            await self.conn.execute("ROLLBACK")
+            raise
+
+        logger.info("TopUp #%s approved: +%s Toman for user %s", request_id, amount, user_id)
+        return True, await self.get_topup_request(request_id), new_balance
+
+    async def reject_topup_request(self, request_id: int, reason: str) -> tuple[bool, TopUpRequest | None]:
+        await self.conn.execute("BEGIN IMMEDIATE")
+        try:
+            cursor = await self.conn.execute(
+                """
+                UPDATE topup_requests
+                SET status = ?, admin_note = ?, updated_at = strftime('%Y-%m-%d %H:%M:%S', 'now')
+                WHERE id = ? AND status = ?
+                """,
+                (TopUpStatus.REJECTED.value, reason, request_id, TopUpStatus.PENDING.value),
+            )
+            await self.conn.execute("COMMIT")
+            if cursor.rowcount == 0:
+                return False, None
+        except Exception:
+            await self.conn.execute("ROLLBACK")
+            raise
+        return True, await self.get_topup_request(request_id)
 
     # ---------- عملیات دسته‌بندی‌ها ----------
 
@@ -537,7 +735,6 @@ class Database:
         )
 
     async def get_active_categories(self) -> list[Category]:
-        """دریافت دسته‌بندی‌های فعال فروشگاه."""
         async with self.conn.execute(
             "SELECT id, name, is_active FROM categories WHERE is_active = 1 ORDER BY id ASC"
         ) as cursor:
@@ -545,7 +742,6 @@ class Database:
             return [self._row_to_category(r) for r in rows]
 
     async def get_all_categories(self) -> list[Category]:
-        """دریافت تمام دسته‌بندی‌ها (فعال و غیرفعال) برای پنل ادمین."""
         async with self.conn.execute(
             "SELECT id, name, is_active FROM categories ORDER BY id ASC"
         ) as cursor:
@@ -553,7 +749,6 @@ class Database:
             return [self._row_to_category(r) for r in rows]
 
     async def get_category(self, category_id: int) -> Category | None:
-        """دریافت یک دسته‌بندی خاص بر اساس شناسه."""
         async with self.conn.execute(
             "SELECT id, name, is_active FROM categories WHERE id = ?",
             (category_id,),
@@ -562,7 +757,6 @@ class Database:
             return self._row_to_category(row) if row else None
 
     async def create_category(self, name: str) -> Category:
-        """افزودن دسته‌بندی جدید."""
         cursor = await self.conn.execute(
             "INSERT INTO categories (name, is_active) VALUES (?, 1)",
             (name.strip(),),
@@ -573,7 +767,6 @@ class Database:
         return cat
 
     async def toggle_category_active(self, category_id: int) -> Category | None:
-        """تغییر وضعیت فعال/غیرفعال یک دسته‌بندی."""
         await self.conn.execute(
             "UPDATE categories SET is_active = CASE WHEN is_active = 1 THEN 0 ELSE 1 END WHERE id = ?",
             (category_id,),
@@ -581,7 +774,6 @@ class Database:
         return await self.get_category(category_id)
 
     async def delete_category(self, category_id: int) -> tuple[bool, str]:
-        """حذف ایمن دسته‌بندی (در صورت وجود سفارش متصل، حذف را مسدود می‌کند)."""
         try:
             cursor = await self.conn.execute("DELETE FROM categories WHERE id = ?", (category_id,))
             if cursor.rowcount == 0:
@@ -615,7 +807,6 @@ class Database:
         )
 
     async def get_products_by_category(self, category_id: int, include_inactive: bool = False) -> list[Product]:
-        """دریافت محصولات یک دسته‌بندی."""
         where_clause = "WHERE category_id = ?" if include_inactive else "WHERE category_id = ? AND is_active = 1"
         async with self.conn.execute(
             f"SELECT {_PRODUCT_SELECT_COLUMNS} FROM products {where_clause} ORDER BY price_toman ASC, id ASC",
@@ -625,7 +816,6 @@ class Database:
             return [self._row_to_product(r) for r in rows]
 
     async def get_all_products(self, delivery_mode: DeliveryMode | None = None) -> list[Product]:
-        """دریافت تمام محصولات (با فیلتر اختیاری حالت تحویل)."""
         if delivery_mode is not None:
             sql = f"SELECT {_PRODUCT_SELECT_COLUMNS} FROM products WHERE delivery_mode = ? ORDER BY category_id ASC, id ASC"
             params: tuple[Any, ...] = (delivery_mode.value,)
@@ -637,7 +827,6 @@ class Database:
             return [self._row_to_product(r) for r in rows]
 
     async def get_product(self, product_id: int) -> Product | None:
-        """دریافت جزئیات کامل یک محصول."""
         async with self.conn.execute(
             f"SELECT {_PRODUCT_SELECT_COLUMNS} FROM products WHERE id = ?",
             (product_id,),
@@ -658,7 +847,6 @@ class Database:
         delivery_mode: DeliveryMode = DeliveryMode.MANUAL,
         delivery_value: int | None = None,
     ) -> Product:
-        """افزودن محصول جدید به فروشگاه."""
         rates = await self.get_currency_settings()
         final_price = self.calculate_price_toman(
             fixed_toman=price_toman,
@@ -696,24 +884,13 @@ class Database:
         return product
 
     async def update_product_field(self, product_id: int, field: str, value: Any) -> Product | None:
-        """ویرایش امن یک فیلد مشخص از محصول."""
         allowed = {"name", "description", "price_toman", "base_price_usd", "base_price_ton", "delivery_mode", "delivery_value"}
         if field not in allowed:
             raise ValueError(f"فیلد غیرمجاز برای ویرایش محصول: {field}")
-
-        await self.conn.execute(
-            f"UPDATE products SET {field} = ? WHERE id = ?",
-            (value, product_id),
-        )
+        await self.conn.execute(f"UPDATE products SET {field} = ? WHERE id = ?", (value, product_id))
         return await self.get_product(product_id)
 
-    async def set_product_pricing(
-        self,
-        product_id: int,
-        pricing_mode: str,
-        value: float,
-    ) -> Product | None:
-        """تنظیم نوع و مقدار قیمت‌گذاری محصول (fixed / usd / ton) و محاسبه خودکار تومان."""
+    async def set_product_pricing(self, product_id: int, pricing_mode: str, value: float) -> Product | None:
         rates = await self.get_currency_settings()
         if pricing_mode == "usd":
             base_usd, base_ton, fixed = value, None, 0
@@ -731,17 +908,12 @@ class Database:
             profit_margin_percent=rates["profit_margin_percent"],
         )
         await self.conn.execute(
-            """
-            UPDATE products
-            SET price_toman = ?, base_price_usd = ?, base_price_ton = ?
-            WHERE id = ?
-            """,
+            "UPDATE products SET price_toman = ?, base_price_usd = ?, base_price_ton = ? WHERE id = ?",
             (final_price, base_usd, base_ton, product_id),
         )
         return await self.get_product(product_id)
 
     async def toggle_product_active(self, product_id: int) -> Product | None:
-        """تغییر وضعیت فعال/غیرفعال یک محصول."""
         await self.conn.execute(
             "UPDATE products SET is_active = CASE WHEN is_active = 1 THEN 0 ELSE 1 END WHERE id = ?",
             (product_id,),
@@ -749,7 +921,6 @@ class Database:
         return await self.get_product(product_id)
 
     async def delete_product(self, product_id: int) -> tuple[bool, str]:
-        """حذف ایمن محصول (در صورت وجود سفارش متصل، پیشنهاد غیرفعال‌سازی می‌دهد)."""
         try:
             cursor = await self.conn.execute("DELETE FROM products WHERE id = ?", (product_id,))
             if cursor.rowcount == 0:
@@ -771,13 +942,9 @@ class Database:
         )
 
     async def create_discount_code(self, code: str, discount_percent: int, max_uses: int) -> DiscountCode:
-        """ثبت کد تخفیف جدید (نام کد به‌صورت خودکار با حروف بزرگ ذخیره می‌شود)."""
         clean_code = code.strip().upper()
         await self.conn.execute(
-            """
-            INSERT INTO discount_codes (code, discount_percent, max_uses, used_count, is_active)
-            VALUES (?, ?, ?, 0, 1)
-            """,
+            "INSERT INTO discount_codes (code, discount_percent, max_uses, used_count, is_active) VALUES (?, ?, ?, 0, 1)",
             (clean_code, int(discount_percent), int(max_uses)),
         )
         discount = await self.get_discount_code(clean_code)
@@ -786,7 +953,6 @@ class Database:
         return discount
 
     async def get_discount_code(self, code: str) -> DiscountCode | None:
-        """دریافت اطلاعات یک کد تخفیف."""
         async with self.conn.execute(
             "SELECT code, discount_percent, max_uses, used_count, is_active FROM discount_codes WHERE code = ?",
             (code.strip().upper(),),
@@ -795,7 +961,6 @@ class Database:
             return self._row_to_discount(row) if row else None
 
     async def get_all_discount_codes(self) -> list[DiscountCode]:
-        """دریافت فهرست تمام کدهای تخفیف برای پنل ادمین."""
         async with self.conn.execute(
             "SELECT code, discount_percent, max_uses, used_count, is_active FROM discount_codes ORDER BY code ASC"
         ) as cursor:
@@ -803,7 +968,6 @@ class Database:
             return [self._row_to_discount(r) for r in rows]
 
     async def toggle_discount_active(self, code: str) -> DiscountCode | None:
-        """فعال یا غیرفعال کردن کد تخفیف."""
         clean_code = code.strip().upper()
         await self.conn.execute(
             "UPDATE discount_codes SET is_active = CASE WHEN is_active = 1 THEN 0 ELSE 1 END WHERE code = ?",
@@ -812,10 +976,6 @@ class Database:
         return await self.get_discount_code(clean_code)
 
     async def validate_discount_for_amount(self, code: str, base_amount: int) -> tuple[bool, str, int, int]:
-        """اعتبارسنجی کد تخفیف و محاسبه مبلغ تخفیف و قیمت نهایی.
-
-        خروجی: (معتبر_است, پیام_فارسی, مبلغ_تخفیف, مبلغ_نهایی)
-        """
         discount = await self.get_discount_code(code)
         if discount is None:
             return False, "کد تخفیف واردشده وجود ندارد.", 0, base_amount
@@ -836,17 +996,14 @@ class Database:
         user_id: int,
         code: str,
     ) -> tuple[bool, str, Order | None]:
-        """اعمال کد تخفیف روی سفارش در وضعیت pending_payment (بدون مصرف سهمیه تا زمان ارسال فیش)."""
         order = await self.get_order(order_id)
         if order is None or order.user_id != user_id or order.status != OrderStatus.PENDING_PAYMENT:
             return False, "این سفارش دیگر قابل ویرایش نیست.", None
-
         product = await self.get_product(order.product_id)
         if product is None:
             return False, "محصول مرتبط با این سفارش پیدا نشد.", None
 
-        base_price = product.price_toman
-        ok, msg, discount_amount, final_amount = await self.validate_discount_for_amount(code, base_price)
+        ok, msg, discount_amount, final_amount = await self.validate_discount_for_amount(code, product.price_toman)
         if not ok:
             return False, msg, None
 
@@ -854,28 +1011,17 @@ class Database:
         await self.conn.execute(
             """
             UPDATE orders
-            SET discount_code = ?,
-                discount_amount_toman = ?,
-                amount_toman = ?,
+            SET discount_code = ?, discount_amount_toman = ?, amount_toman = ?,
                 updated_at = strftime('%Y-%m-%d %H:%M:%S', 'now')
             WHERE id = ? AND user_id = ? AND status = ?
             """,
-            (
-                clean_code,
-                discount_amount,
-                final_amount,
-                order_id,
-                user_id,
-                OrderStatus.PENDING_PAYMENT.value,
-            ),
+            (clean_code, discount_amount, final_amount, order_id, user_id, OrderStatus.PENDING_PAYMENT.value),
         )
-        updated_order = await self.get_order(order_id)
-        return True, msg, updated_order
+        return True, msg, await self.get_order(order_id)
 
-    # ---------- عملیات انبار خودکار (Auto-Stock Inventory) ----------
+    # ---------- عملیات انبار خودکار ----------
 
     async def get_available_stock_count(self, product_id: int) -> int:
-        """شمارش تعداد آیتم‌های فروش‌نرفته یک محصول در انبار."""
         async with self.conn.execute(
             "SELECT COUNT(*) AS cnt FROM product_stock WHERE product_id = ? AND is_sold = 0",
             (product_id,),
@@ -884,7 +1030,6 @@ class Database:
             return int(row["cnt"]) if row else 0
 
     async def get_stock_counts_map(self) -> dict[int, int]:
-        """دریافت نقشه موجودی انبار برای تمام محصولات با یک کوئری سریع."""
         async with self.conn.execute(
             "SELECT product_id, COUNT(*) AS cnt FROM product_stock WHERE is_sold = 0 GROUP BY product_id"
         ) as cursor:
@@ -892,11 +1037,9 @@ class Database:
             return {int(r["product_id"]): int(r["cnt"]) for r in rows}
 
     async def add_bulk_stock_items(self, product_id: int, lines: list[str]) -> int:
-        """افزودن دسته‌جمعی اکانت/کدهای گیفت به انبار یک محصول (هر خط یک آیتم)."""
         cleaned_items = [line.strip() for line in lines if line.strip()]
         if not cleaned_items:
             return 0
-
         await self.conn.execute("BEGIN IMMEDIATE")
         try:
             await self.conn.executemany(
@@ -907,11 +1050,10 @@ class Database:
         except Exception:
             await self.conn.execute("ROLLBACK")
             raise
-
         logger.info("%s آیتم جدید به انبار محصول #%s اضافه شد.", len(cleaned_items), product_id)
         return len(cleaned_items)
 
-    # ---------- عملیات سفارش‌ها ----------
+    # ---------- عملیات سفارش‌ها و پرداخت از کیف پول ----------
 
     @staticmethod
     def _row_to_order(row: aiosqlite.Row) -> Order:
@@ -939,21 +1081,16 @@ class Database:
         amount_toman: int,
         status: OrderStatus = OrderStatus.PENDING_PAYMENT,
     ) -> Order:
-        """ثبت سفارش جدید در دیتابیس."""
         cursor = await self.conn.execute(
-            """
-            INSERT INTO orders (user_id, product_id, target_info, amount_toman, status)
-            VALUES (?, ?, ?, ?, ?)
-            """,
+            "INSERT INTO orders (user_id, product_id, target_info, amount_toman, status) VALUES (?, ?, ?, ?, ?)",
             (user_id, product_id, target_info, amount_toman, status.value),
         )
         order = await self.get_order(int(cursor.lastrowid))
         if order is None:
-            raise RuntimeError(f"خطا در بازیابی سفارش ثبت‌شده با شناسه {cursor.lastrowid}")
+            raise RuntimeError("خطا در بازیابی سفارش ثبت‌شده.")
         return order
 
     async def get_order(self, order_id: int) -> Order | None:
-        """دریافت اطلاعات یک سفارش."""
         async with self.conn.execute(
             f"SELECT {_ORDER_SELECT_COLUMNS} FROM orders WHERE id = ?",
             (order_id,),
@@ -962,7 +1099,6 @@ class Database:
             return self._row_to_order(row) if row else None
 
     async def get_order_with_details(self, order_id: int) -> tuple[Order, Product, User] | None:
-        """دریافت سفارش به‌همراه اطلاعات محصول و خریدار."""
         order = await self.get_order(order_id)
         if order is None:
             return None
@@ -973,11 +1109,10 @@ class Database:
         return order, product, user
 
     async def attach_receipt(self, order_id: int, user_id: int, receipt_file_id: str) -> tuple[bool, str]:
-        """ثبت اتمیک عکس فیش، تغییر وضعیت به waiting_approval و مصرف سهمیه کد تخفیف (در صورت وجود)."""
         await self.conn.execute("BEGIN IMMEDIATE")
         try:
             async with self.conn.execute(
-                "SELECT status, discount_code, product_id FROM orders WHERE id = ? AND user_id = ?",
+                "SELECT status, discount_code FROM orders WHERE id = ? AND user_id = ?",
                 (order_id, user_id),
             ) as cursor:
                 row = await cursor.fetchone()
@@ -985,21 +1120,17 @@ class Database:
             if row is None:
                 await self.conn.execute("ROLLBACK")
                 return False, "سفارش مورد نظر پیدا نشد."
-
             if row["status"] != OrderStatus.PENDING_PAYMENT.value:
                 await self.conn.execute("ROLLBACK")
                 return False, "این سفارش قبلاً ثبت یا لغو شده است."
 
             discount_code = row["discount_code"]
             if discount_code:
-                # افزایش اتمیک شمارنده استفاده کد تخفیف با بررسی مجدد سقف استفاده
                 dc_cursor = await self.conn.execute(
                     """
                     UPDATE discount_codes
                     SET used_count = used_count + 1
-                    WHERE code = ?
-                      AND is_active = 1
-                      AND (max_uses = 0 OR used_count < max_uses)
+                    WHERE code = ? AND is_active = 1 AND (max_uses = 0 OR used_count < max_uses)
                     """,
                     (discount_code,),
                 )
@@ -1014,21 +1145,73 @@ class Database:
             await self.conn.execute(
                 """
                 UPDATE orders
-                SET receipt_file_id = ?,
+                SET receipt_file_id = ?, status = ?, updated_at = strftime('%Y-%m-%d %H:%M:%S', 'now')
+                WHERE id = ? AND user_id = ? AND status = ?
+                """,
+                (receipt_file_id, OrderStatus.WAITING_APPROVAL.value, order_id, user_id, OrderStatus.PENDING_PAYMENT.value),
+            )
+            await self.conn.execute("COMMIT")
+            return True, "فیش با موفقیت ثبت شد."
+        except Exception:
+            await self.conn.execute("ROLLBACK")
+            raise
+
+    async def pay_order_from_wallet(self, order_id: int, user_id: int) -> tuple[bool, str, int]:
+        """پرداخت اتمیک سفارش از موجودی کیف پول کاربر."""
+        await self.conn.execute("BEGIN IMMEDIATE")
+        try:
+            async with self.conn.execute(
+                "SELECT status, amount_toman, discount_code FROM orders WHERE id = ? AND user_id = ?",
+                (order_id, user_id),
+            ) as cursor:
+                order_row = await cursor.fetchone()
+
+            if order_row is None:
+                await self.conn.execute("ROLLBACK")
+                return False, "سفارش پیدا نشد.", 0
+            if order_row["status"] != OrderStatus.PENDING_PAYMENT.value:
+                await self.conn.execute("ROLLBACK")
+                return False, "این سفارش قبلاً پرداخت یا لغو شده است.", 0
+
+            amount = int(order_row["amount_toman"])
+            bal_cursor = await self.conn.execute(
+                "UPDATE users SET balance = balance - ? WHERE user_id = ? AND balance >= ?",
+                (amount, user_id, amount),
+            )
+            if bal_cursor.rowcount == 0:
+                await self.conn.execute("ROLLBACK")
+                return False, "موجودی کیف پول شما برای پرداخت این سفارش کافی نیست.", 0
+
+            discount_code = order_row["discount_code"]
+            if discount_code:
+                dc_cursor = await self.conn.execute(
+                    """
+                    UPDATE discount_codes
+                    SET used_count = used_count + 1
+                    WHERE code = ? AND is_active = 1 AND (max_uses = 0 OR used_count < max_uses)
+                    """,
+                    (discount_code,),
+                )
+                if dc_cursor.rowcount == 0:
+                    await self.conn.execute("ROLLBACK")
+                    return False, f"کد تخفیف {discount_code} دیگر معتبر نیست.", 0
+
+            await self.conn.execute(
+                """
+                UPDATE orders
+                SET receipt_file_id = 'WALLET_PAID',
                     status = ?,
                     updated_at = strftime('%Y-%m-%d %H:%M:%S', 'now')
                 WHERE id = ? AND user_id = ? AND status = ?
                 """,
-                (
-                    receipt_file_id,
-                    OrderStatus.WAITING_APPROVAL.value,
-                    order_id,
-                    user_id,
-                    OrderStatus.PENDING_PAYMENT.value,
-                ),
+                (OrderStatus.WAITING_APPROVAL.value, order_id, user_id, OrderStatus.PENDING_PAYMENT.value),
             )
+            async with self.conn.execute("SELECT balance FROM users WHERE user_id = ?", (user_id,)) as cursor:
+                new_bal = int((await cursor.fetchone())["balance"])
+
             await self.conn.execute("COMMIT")
-            return True, "فیش با موفقیت ثبت شد."
+            logger.info("Order #%s paid from wallet by user %s (%s Toman)", order_id, user_id, amount)
+            return True, "پرداخت با موفقیت از کیف پول انجام شد.", new_bal
         except Exception:
             await self.conn.execute("ROLLBACK")
             raise
@@ -1038,14 +1221,6 @@ class Database:
         order_id: int,
         admin_note: str | None = None,
     ) -> tuple[str, str | None]:
-        """تخصیص اتمیک ۱ آیتم از انبار خودکار و تکمیل سفارش (جلوگیری از تحویل تکراری).
-
-        کدهای بازگشتی وضعیت:
-        - ("ok", stock_content)
-        - ("already_processed", None)
-        - ("out_of_stock", None)
-        - ("not_found", None)
-        """
         await self.conn.execute("BEGIN IMMEDIATE")
         try:
             async with self.conn.execute(
@@ -1057,19 +1232,12 @@ class Database:
             if order_row is None:
                 await self.conn.execute("ROLLBACK")
                 return "not_found", None
-
             if order_row["status"] != OrderStatus.WAITING_APPROVAL.value or order_row["delivery_ref"]:
                 await self.conn.execute("ROLLBACK")
                 return "already_processed", None
 
             async with self.conn.execute(
-                """
-                SELECT id, content
-                FROM product_stock
-                WHERE product_id = ? AND is_sold = 0
-                ORDER BY id ASC
-                LIMIT 1
-                """,
+                "SELECT id, content FROM product_stock WHERE product_id = ? AND is_sold = 0 ORDER BY id ASC LIMIT 1",
                 (order_row["product_id"],),
             ) as cursor:
                 stock_row = await cursor.fetchone()
@@ -1086,24 +1254,14 @@ class Database:
                 "UPDATE product_stock SET is_sold = 1, order_id = ? WHERE id = ? AND is_sold = 0",
                 (order_id, stock_id),
             )
-
             final_note = stock_content if not admin_note else f"{stock_content}\n\n{admin_note}"
             await self.conn.execute(
                 """
                 UPDATE orders
-                SET status = ?,
-                    admin_note = ?,
-                    delivery_ref = ?,
-                    updated_at = strftime('%Y-%m-%d %H:%M:%S', 'now')
+                SET status = ?, admin_note = ?, delivery_ref = ?, updated_at = strftime('%Y-%m-%d %H:%M:%S', 'now')
                 WHERE id = ? AND status = ?
                 """,
-                (
-                    OrderStatus.COMPLETED.value,
-                    final_note,
-                    f"stock:{stock_id}",
-                    order_id,
-                    OrderStatus.WAITING_APPROVAL.value,
-                ),
+                (OrderStatus.COMPLETED.value, final_note, f"stock:{stock_id}", order_id, OrderStatus.WAITING_APPROVAL.value),
             )
             await self.conn.execute("COMMIT")
             logger.info("تحویل خودکار انبار موفق: سفارش #%s <- آیتم انبار #%s", order_id, stock_id)
@@ -1118,25 +1276,16 @@ class Database:
         admin_note: str | None = None,
         delivery_ref: str | None = None,
     ) -> bool:
-        """تأیید و تکمیل اتمیک سفارش (دستی یا پس از موفقیت Fragment API)."""
         await self.conn.execute("BEGIN IMMEDIATE")
         try:
             cursor = await self.conn.execute(
                 """
                 UPDATE orders
-                SET status = ?,
-                    admin_note = ?,
-                    delivery_ref = COALESCE(?, delivery_ref),
+                SET status = ?, admin_note = ?, delivery_ref = COALESCE(?, delivery_ref),
                     updated_at = strftime('%Y-%m-%d %H:%M:%S', 'now')
                 WHERE id = ? AND status = ?
                 """,
-                (
-                    OrderStatus.COMPLETED.value,
-                    admin_note,
-                    delivery_ref,
-                    order_id,
-                    OrderStatus.WAITING_APPROVAL.value,
-                ),
+                (OrderStatus.COMPLETED.value, admin_note, delivery_ref, order_id, OrderStatus.WAITING_APPROVAL.value),
             )
             await self.conn.execute("COMMIT")
             return cursor.rowcount > 0
@@ -1145,23 +1294,15 @@ class Database:
             raise
 
     async def reject_order(self, order_id: int, reason: str) -> bool:
-        """رد اتمیک سفارش همراه با دلیل."""
         await self.conn.execute("BEGIN IMMEDIATE")
         try:
             cursor = await self.conn.execute(
                 """
                 UPDATE orders
-                SET status = ?,
-                    admin_note = ?,
-                    updated_at = strftime('%Y-%m-%d %H:%M:%S', 'now')
+                SET status = ?, admin_note = ?, updated_at = strftime('%Y-%m-%d %H:%M:%S', 'now')
                 WHERE id = ? AND status = ?
                 """,
-                (
-                    OrderStatus.REJECTED.value,
-                    reason,
-                    order_id,
-                    OrderStatus.WAITING_APPROVAL.value,
-                ),
+                (OrderStatus.REJECTED.value, reason, order_id, OrderStatus.WAITING_APPROVAL.value),
             )
             await self.conn.execute("COMMIT")
             return cursor.rowcount > 0
@@ -1170,7 +1311,6 @@ class Database:
             raise
 
     async def delete_pending_order(self, order_id: int, user_id: int) -> bool:
-        """حذف سفارش پرداخت‌نشده هنگام انصراف مشتری."""
         cursor = await self.conn.execute(
             "DELETE FROM orders WHERE id = ? AND user_id = ? AND status = ?",
             (order_id, user_id, OrderStatus.PENDING_PAYMENT.value),
@@ -1178,7 +1318,6 @@ class Database:
         return cursor.rowcount > 0
 
     async def get_user_orders(self, user_id: int, limit: int = 10) -> list[tuple[Order, str]]:
-        """دریافت آخرین سفارش‌های مشتری همراه با نام محصول."""
         async with self.conn.execute(
             """
             SELECT
@@ -1197,12 +1336,7 @@ class Database:
             rows = await cursor.fetchall()
             return [(self._row_to_order(r), r["product_name"]) for r in rows]
 
-    async def get_orders_by_status(
-        self,
-        status: OrderStatus,
-        limit: int = 20,
-    ) -> list[tuple[Order, str, str]]:
-        """دریافت سفارش‌ها بر اساس وضعیت برای پنل ادمین."""
+    async def get_orders_by_status(self, status: OrderStatus, limit: int = 20) -> list[tuple[Order, str, str]]:
         async with self.conn.execute(
             """
             SELECT
@@ -1223,10 +1357,7 @@ class Database:
             rows = await cursor.fetchall()
             return [(self._row_to_order(r), r["product_name"], r["user_full_name"]) for r in rows]
 
-    # ---------- آمار جامع برای پنل مدیریت ----------
-
     async def get_stats(self) -> dict[str, int]:
-        """گزارش کامل کاربران، سفارش‌ها، سفارش‌های در انتظار و کل درآمد (تومان)."""
         queries = {
             "users": "SELECT COUNT(*) AS cnt FROM users",
             "categories": "SELECT COUNT(*) AS cnt FROM categories WHERE is_active = 1",
@@ -1234,6 +1365,9 @@ class Database:
             "orders": "SELECT COUNT(*) AS cnt FROM orders",
             "waiting_approval": (
                 f"SELECT COUNT(*) AS cnt FROM orders WHERE status = '{OrderStatus.WAITING_APPROVAL.value}'"
+            ),
+            "pending_topups": (
+                f"SELECT COUNT(*) AS cnt FROM topup_requests WHERE status = '{TopUpStatus.PENDING.value}'"
             ),
             "revenue_toman": (
                 f"SELECT COALESCE(SUM(amount_toman), 0) AS cnt FROM orders WHERE status = '{OrderStatus.COMPLETED.value}'"
