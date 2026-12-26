@@ -1,22 +1,36 @@
-"""مدیریت دسته‌بندی‌ها، محصولات (قیمت ثابت/USD/TON و حالت تحویل) و انبار خودکار (Bulk Stock)."""
+"""مدیریت دسته‌بندی‌ها، محصولات (قیمت ثابت/USD/TON و حالت تحویل) و انبار خودکار — فقط کیبورد پایین صفحه."""
 
 from __future__ import annotations
 
 from aiogram import F, Router
-from aiogram.exceptions import TelegramBadRequest
 from aiogram.filters import StateFilter
 from aiogram.fsm.context import FSMContext
-from aiogram.types import CallbackQuery, Message
+from aiogram.types import Message
 
 from database.db import Database
 from database.models import DeliveryMode, Product, ProductType
 from filters.admin import IsAdminFilter
-from keyboards.inline import (
-    AdminCatCB,
-    AdminCB,
-    AdminPickCB,
-    AdminProdCB,
-    AdminStockCB,
+from keyboards.reply import (
+    BTN_ADM_CATALOG,
+    BTN_ADM_FILL_STOCK,
+    BTN_ADM_STOCK,
+    BTN_BACK,
+    BTN_CANCEL,
+    BTN_CAT_ADD,
+    BTN_CAT_LIST,
+    BTN_DELETE,
+    BTN_EDIT_DESC,
+    BTN_EDIT_MODE,
+    BTN_EDIT_NAME,
+    BTN_EDIT_PRICE,
+    BTN_PROD_ADD,
+    BTN_PROD_LIST,
+    BTN_TOGGLE_OFF,
+    BTN_TOGGLE_ON,
+    DELIVERY_MODE_CHOICE_MAP,
+    PRICING_CHOICE_MAP,
+    PRODUCT_TYPE_CHOICE_MAP,
+    REQ_INPUT_CHOICE_MAP,
     get_admin_back_home_keyboard,
     get_admin_catalog_menu_keyboard,
     get_admin_categories_keyboard,
@@ -29,8 +43,9 @@ from keyboards.inline import (
     get_admin_product_detail_keyboard,
     get_admin_products_keyboard,
     get_admin_stock_keyboard,
+    get_cancel_keyboard,
 )
-from states import AdminCategoryStates, AdminProductStates, AdminStockStates
+from states import AdminCategoryStates, AdminMenuStates, AdminProductStates, AdminStockStates
 from utils.formatting import (
     DELIVERY_MODE_LABELS,
     PRODUCT_TYPE_LABELS,
@@ -75,236 +90,290 @@ def _format_admin_product_detail(product: Product, category_name: str, stock_qty
     )
 
 
+async def _show_catalog_menu(message: Message, state: FSMContext) -> None:
+    await state.set_state(AdminMenuStates.catalog_menu)
+    await message.answer(
+        "📦 <b>مدیریت محصولات و دسته‌بندی‌ها</b>\n\nیکی از گزینه‌های پایین را انتخاب کنید 👇",
+        reply_markup=get_admin_catalog_menu_keyboard(),
+    )
+
+
+async def _show_cats_list(message: Message, state: FSMContext, db: Database) -> None:
+    cats = await db.get_all_categories()
+    markup, cat_map = get_admin_categories_keyboard(cats)
+    await state.set_state(AdminMenuStates.cats_list)
+    await state.update_data(adm_cat_map=cat_map)
+    text = "📁 <b>فهرست دسته‌بندی‌ها</b>\nبرای تغییر وضعیت یا حذف، یک دسته را انتخاب کنید:" if cats else "هنوز هیچ دسته‌بندی ثبت نشده است."
+    await message.answer(text, reply_markup=markup)
+
+
+async def _show_prods_list(message: Message, state: FSMContext, db: Database) -> None:
+    prods = await db.get_all_products()
+    markup, prod_map = get_admin_products_keyboard(prods)
+    await state.set_state(AdminMenuStates.prods_list)
+    await state.update_data(adm_prod_map=prod_map)
+    text = "🛍 <b>فهرست محصولات فروشگاه</b>\nبرای ویرایش یا حذف، یک محصول را انتخاب کنید:" if prods else "هنوز محصولی ثبت نشده است."
+    await message.answer(text, reply_markup=markup)
+
+
+async def _show_prod_detail(message: Message, state: FSMContext, db: Database, product: Product, prefix: str = "") -> None:
+    cat = await db.get_category(product.category_id)
+    stock_qty = await db.get_available_stock_count(product.id) if product.delivery_mode == DeliveryMode.AUTO_STOCK else None
+    await state.set_state(AdminMenuStates.prod_detail)
+    await state.update_data(adm_product_id=product.id)
+    body = _format_admin_product_detail(product, cat.name if cat else "نامشخص", stock_qty)
+    await message.answer(f"{prefix}\n\n{body}" if prefix else body, reply_markup=get_admin_product_detail_keyboard(product))
+
+
 # ---------- منوی کاتالوگ ----------
 
-@router.callback_query(AdminCB.filter(F.action == "catalog"), IsAdminFilter(), StateFilter("*"))
-async def cb_admin_catalog(callback: CallbackQuery, state: FSMContext) -> None:
-    await state.clear()
-    await callback.answer()
-    if isinstance(callback.message, Message):
-        await callback.message.edit_text(
-            "📦 <b>مدیریت محصولات و دسته‌بندی‌ها</b>\n\nیکی از گزینه‌ها را انتخاب کنید:",
-            reply_markup=get_admin_catalog_menu_keyboard(),
-        )
+@router.message(AdminMenuStates.home, F.text == BTN_ADM_CATALOG, IsAdminFilter())
+async def handle_admin_catalog(message: Message, state: FSMContext) -> None:
+    await _show_catalog_menu(message, state)
+
+
+@router.message(StateFilter(AdminMenuStates.cats_list, AdminMenuStates.prods_list), F.text == BTN_BACK, IsAdminFilter())
+async def handle_back_to_catalog(message: Message, state: FSMContext) -> None:
+    await _show_catalog_menu(message, state)
 
 
 # ---------- مدیریت دسته‌بندی‌ها ----------
 
-@router.callback_query(AdminCatCB.filter(F.action == "list"), IsAdminFilter())
-async def cb_cat_list(callback: CallbackQuery, db: Database) -> None:
-    cats = await db.get_all_categories()
-    await callback.answer()
-    if not isinstance(callback.message, Message):
-        return
-    text = "📁 <b>فهرست دسته‌بندی‌ها</b>\nبرای تغییر وضعیت یا حذف، روی دسته بزنید:"
-    if not cats:
-        text = "هنوز هیچ دسته‌بندی ثبت نشده است."
-    await callback.message.edit_text(text, reply_markup=get_admin_categories_keyboard(cats))
+@router.message(AdminMenuStates.catalog_menu, F.text == BTN_CAT_LIST, IsAdminFilter())
+async def handle_cat_list(message: Message, state: FSMContext, db: Database) -> None:
+    await _show_cats_list(message, state, db)
 
 
-@router.callback_query(AdminCatCB.filter(F.action == "add"), IsAdminFilter())
-async def cb_cat_add_start(callback: CallbackQuery, state: FSMContext) -> None:
+@router.message(StateFilter(AdminMenuStates.catalog_menu, AdminMenuStates.cats_list), F.text == BTN_CAT_ADD, IsAdminFilter())
+async def handle_cat_add_start(message: Message, state: FSMContext) -> None:
     await state.set_state(AdminCategoryStates.waiting_name)
-    await callback.answer()
-    if isinstance(callback.message, Message):
-        await callback.message.answer("➕ نام دسته‌بندی جدید را ارسال کنید (یا /admin برای انصراف):")
+    await message.answer("➕ نام دسته‌بندی جدید را ارسال کنید:", reply_markup=get_cancel_keyboard())
 
 
-@router.message(AdminCategoryStates.waiting_name, IsAdminFilter(), F.text)
+@router.message(AdminCategoryStates.waiting_name, F.text == BTN_CANCEL, IsAdminFilter())
+async def handle_cat_add_cancel(message: Message, state: FSMContext) -> None:
+    await _show_catalog_menu(message, state)
+
+
+@router.message(AdminCategoryStates.waiting_name, F.text, IsAdminFilter())
 async def handle_cat_add_name(message: Message, state: FSMContext, db: Database) -> None:
     if not message.text or len(message.text.strip()) < 2:
         await message.answer("⚠️ نام دسته‌بندی حداقل باید ۲ کاراکتر باشد.")
         return
     cat = await db.create_category(message.text.strip())
-    await state.clear()
+    await state.set_state(AdminMenuStates.catalog_menu)
     await message.answer(
         f"✅ دسته‌بندی <b>{escape_html(cat.name)}</b> با موفقیت ایجاد شد.",
         reply_markup=get_admin_catalog_menu_keyboard(),
     )
 
 
-@router.callback_query(AdminCatCB.filter(F.action == "view"), IsAdminFilter())
-async def cb_cat_view(callback: CallbackQuery, callback_data: AdminCatCB, db: Database) -> None:
-    cat = await db.get_category(callback_data.category_id)
+@router.message(AdminMenuStates.cats_list, F.text, IsAdminFilter())
+async def handle_cat_pick(message: Message, state: FSMContext, db: Database) -> None:
+    if not message.text:
+        return
+    data = await state.get_data()
+    cat_map: dict[str, int] = data.get("adm_cat_map") or {}
+    cat_id = cat_map.get(message.text.strip())
+    if not cat_id:
+        await message.answer("لطفاً یکی از دسته‌بندی‌های پایین را انتخاب کنید.")
+        return
+    cat = await db.get_category(int(cat_id))
     if cat is None:
-        await callback.answer("دسته‌بندی پیدا نشد.", show_alert=True)
+        await _show_cats_list(message, state, db)
         return
     products = await db.get_products_by_category(cat.id, include_inactive=True)
     status = "🟢 فعال" if cat.is_active else "🔴 غیرفعال"
-    await callback.answer()
-    if isinstance(callback.message, Message):
-        await callback.message.edit_text(
-            f"📁 <b>{escape_html(cat.name)}</b>\n"
-            f"وضعیت: {status}\n"
-            f"تعداد محصولات: {to_persian_digits(len(products))} مورد",
-            reply_markup=get_admin_category_detail_keyboard(cat),
-        )
+    await state.set_state(AdminMenuStates.cat_detail)
+    await state.update_data(adm_category_id=cat.id)
+    await message.answer(
+        f"📁 <b>{escape_html(cat.name)}</b>\n"
+        f"وضعیت: {status}\n"
+        f"تعداد محصولات: {to_persian_digits(len(products))} مورد",
+        reply_markup=get_admin_category_detail_keyboard(cat),
+    )
 
 
-@router.callback_query(AdminCatCB.filter(F.action == "toggle"), IsAdminFilter())
-async def cb_cat_toggle(callback: CallbackQuery, callback_data: AdminCatCB, db: Database) -> None:
-    cat = await db.toggle_category_active(callback_data.category_id)
+@router.message(AdminMenuStates.cat_detail, F.text == BTN_BACK, IsAdminFilter())
+async def handle_cat_detail_back(message: Message, state: FSMContext, db: Database) -> None:
+    await _show_cats_list(message, state, db)
+
+
+@router.message(AdminMenuStates.cat_detail, F.text.in_({BTN_TOGGLE_ON, BTN_TOGGLE_OFF}), IsAdminFilter())
+async def handle_cat_toggle(message: Message, state: FSMContext, db: Database) -> None:
+    data = await state.get_data()
+    cat_id = int(data.get("adm_category_id", 0) or 0)
+    cat = await db.toggle_category_active(cat_id)
     if cat is None:
-        await callback.answer("دسته‌بندی پیدا نشد.", show_alert=True)
+        await _show_cats_list(message, state, db)
         return
     products = await db.get_products_by_category(cat.id, include_inactive=True)
-    status = "فعال" if cat.is_active else "غیرفعال"
-    await callback.answer(f"دسته‌بندی {status} شد.")
-    if isinstance(callback.message, Message):
-        await callback.message.edit_text(
-            f"📁 <b>{escape_html(cat.name)}</b>\n"
-            f"وضعیت: {'🟢 فعال' if cat.is_active else '🔴 غیرفعال'}\n"
-            f"تعداد محصولات: {to_persian_digits(len(products))} مورد",
-            reply_markup=get_admin_category_detail_keyboard(cat),
-        )
+    await message.answer(
+        f"📁 <b>{escape_html(cat.name)}</b>\n"
+        f"وضعیت: {'🟢 فعال' if cat.is_active else '🔴 غیرفعال'}\n"
+        f"تعداد محصولات: {to_persian_digits(len(products))} مورد",
+        reply_markup=get_admin_category_detail_keyboard(cat),
+    )
 
 
-@router.callback_query(AdminCatCB.filter(F.action == "delete"), IsAdminFilter())
-async def cb_cat_delete(callback: CallbackQuery, callback_data: AdminCatCB, db: Database) -> None:
-    ok, msg = await db.delete_category(callback_data.category_id)
-    await callback.answer(msg, show_alert=True)
-    if ok and isinstance(callback.message, Message):
-        cats = await db.get_all_categories()
-        await callback.message.edit_text(
-            "📁 <b>فهرست دسته‌بندی‌ها</b>",
-            reply_markup=get_admin_categories_keyboard(cats),
-        )
+@router.message(AdminMenuStates.cat_detail, F.text == BTN_DELETE, IsAdminFilter())
+async def handle_cat_delete(message: Message, state: FSMContext, db: Database) -> None:
+    data = await state.get_data()
+    cat_id = int(data.get("adm_category_id", 0) or 0)
+    ok, msg = await db.delete_category(cat_id)
+    await message.answer(escape_html(msg))
+    if ok:
+        await _show_cats_list(message, state, db)
 
 
 # ---------- مدیریت محصولات ----------
 
-@router.callback_query(AdminProdCB.filter(F.action == "list"), IsAdminFilter())
-async def cb_prod_list(callback: CallbackQuery, db: Database) -> None:
-    products = await db.get_all_products()
-    await callback.answer()
-    if not isinstance(callback.message, Message):
+@router.message(AdminMenuStates.catalog_menu, F.text == BTN_PROD_LIST, IsAdminFilter())
+async def handle_prod_list(message: Message, state: FSMContext, db: Database) -> None:
+    await _show_prods_list(message, state, db)
+
+
+@router.message(AdminMenuStates.prods_list, F.text, IsAdminFilter())
+async def handle_prod_pick(message: Message, state: FSMContext, db: Database) -> None:
+    if not message.text:
         return
-    text = "🛍 <b>فهرست محصولات فروشگاه</b>\nبرای ویرایش، تغییر حالت تحویل یا حذف، روی محصول بزنید:"
-    if not products:
-        text = "هنوز محصولی ثبت نشده است."
-    await callback.message.edit_text(text, reply_markup=get_admin_products_keyboard(products))
-
-
-@router.callback_query(AdminProdCB.filter(F.action == "view"), IsAdminFilter())
-async def cb_prod_view(callback: CallbackQuery, callback_data: AdminProdCB, db: Database) -> None:
-    product = await db.get_product(callback_data.product_id)
+    if message.text.strip() == BTN_PROD_ADD:
+        await handle_prod_add_start(message, state, db)
+        return
+    data = await state.get_data()
+    prod_map: dict[str, int] = data.get("adm_prod_map") or {}
+    prod_id = prod_map.get(message.text.strip())
+    if not prod_id:
+        await message.answer("لطفاً یکی از محصولات پایین را انتخاب کنید.")
+        return
+    product = await db.get_product(int(prod_id))
     if product is None:
-        await callback.answer("محصول پیدا نشد.", show_alert=True)
+        await _show_prods_list(message, state, db)
         return
-    cat = await db.get_category(product.category_id)
-    stock_qty = await db.get_available_stock_count(product.id) if product.delivery_mode == DeliveryMode.AUTO_STOCK else None
-    await callback.answer()
-    if isinstance(callback.message, Message):
-        await callback.message.edit_text(
-            _format_admin_product_detail(product, cat.name if cat else "نامشخص", stock_qty),
-            reply_markup=get_admin_product_detail_keyboard(product),
-        )
+    await _show_prod_detail(message, state, db, product)
 
 
-@router.callback_query(AdminProdCB.filter(F.action == "toggle"), IsAdminFilter())
-async def cb_prod_toggle(callback: CallbackQuery, callback_data: AdminProdCB, db: Database) -> None:
-    product = await db.toggle_product_active(callback_data.product_id)
+@router.message(AdminMenuStates.prod_detail, F.text == BTN_BACK, IsAdminFilter())
+async def handle_prod_detail_back(message: Message, state: FSMContext, db: Database) -> None:
+    await _show_prods_list(message, state, db)
+
+
+@router.message(AdminMenuStates.prod_detail, F.text.in_({BTN_TOGGLE_ON, BTN_TOGGLE_OFF}), IsAdminFilter())
+async def handle_prod_toggle(message: Message, state: FSMContext, db: Database) -> None:
+    data = await state.get_data()
+    product = await db.toggle_product_active(int(data.get("adm_product_id", 0) or 0))
     if product is None:
-        await callback.answer("محصول پیدا نشد.", show_alert=True)
+        await _show_prods_list(message, state, db)
         return
-    cat = await db.get_category(product.category_id)
-    stock_qty = await db.get_available_stock_count(product.id) if product.delivery_mode == DeliveryMode.AUTO_STOCK else None
-    await callback.answer("وضعیت محصول تغییر کرد.")
-    if isinstance(callback.message, Message):
-        try:
-            await callback.message.edit_text(
-                _format_admin_product_detail(product, cat.name if cat else "نامشخص", stock_qty),
-                reply_markup=get_admin_product_detail_keyboard(product),
-            )
-        except TelegramBadRequest:
-            pass
+    await _show_prod_detail(message, state, db, product, prefix="✅ وضعیت محصول تغییر کرد.")
 
 
-@router.callback_query(AdminProdCB.filter(F.action == "delete"), IsAdminFilter())
-async def cb_prod_delete(callback: CallbackQuery, callback_data: AdminProdCB, db: Database) -> None:
-    ok, msg = await db.delete_product(callback_data.product_id)
-    await callback.answer(msg, show_alert=True)
-    if ok and isinstance(callback.message, Message):
-        products = await db.get_all_products()
-        await callback.message.edit_text(
-            "🛍 <b>فهرست محصولات فروشگاه</b>",
-            reply_markup=get_admin_products_keyboard(products),
-        )
+@router.message(AdminMenuStates.prod_detail, F.text == BTN_DELETE, IsAdminFilter())
+async def handle_prod_delete(message: Message, state: FSMContext, db: Database) -> None:
+    data = await state.get_data()
+    ok, msg = await db.delete_product(int(data.get("adm_product_id", 0) or 0))
+    await message.answer(escape_html(msg))
+    if ok:
+        await _show_prods_list(message, state, db)
 
 
-# ---------- ویرایش سریع نام / توضیحات / قیمت / حالت تحویل ----------
-
-@router.callback_query(AdminProdCB.filter(F.action == "edit_name"), IsAdminFilter())
-async def cb_prod_edit_name(callback: CallbackQuery, callback_data: AdminProdCB, state: FSMContext) -> None:
+@router.message(AdminMenuStates.prod_detail, F.text == BTN_EDIT_NAME, IsAdminFilter())
+async def handle_prod_edit_name(message: Message, state: FSMContext) -> None:
+    data = await state.get_data()
     await state.set_state(AdminProductStates.waiting_edit_value)
-    await state.update_data(edit_product_id=callback_data.product_id, edit_field="name")
-    await callback.answer()
-    if isinstance(callback.message, Message):
-        await callback.message.answer("✏️ نام جدید محصول را ارسال کنید (یا /admin برای انصراف):")
+    await state.update_data(edit_product_id=int(data.get("adm_product_id", 0) or 0), edit_field="name")
+    await message.answer("✏️ نام جدید محصول را ارسال کنید:", reply_markup=get_cancel_keyboard())
 
 
-@router.callback_query(AdminProdCB.filter(F.action == "edit_desc"), IsAdminFilter())
-async def cb_prod_edit_desc(callback: CallbackQuery, callback_data: AdminProdCB, state: FSMContext) -> None:
+@router.message(AdminMenuStates.prod_detail, F.text == BTN_EDIT_DESC, IsAdminFilter())
+async def handle_prod_edit_desc(message: Message, state: FSMContext) -> None:
+    data = await state.get_data()
     await state.set_state(AdminProductStates.waiting_edit_value)
-    await state.update_data(edit_product_id=callback_data.product_id, edit_field="description")
-    await callback.answer()
-    if isinstance(callback.message, Message):
-        await callback.message.answer("📝 توضیحات جدید محصول را ارسال کنید:")
+    await state.update_data(edit_product_id=int(data.get("adm_product_id", 0) or 0), edit_field="description")
+    await message.answer("📝 توضیحات جدید محصول را ارسال کنید:", reply_markup=get_cancel_keyboard())
 
 
-@router.callback_query(AdminProdCB.filter(F.action == "edit_price"), IsAdminFilter())
-async def cb_prod_edit_price(callback: CallbackQuery, callback_data: AdminProdCB, state: FSMContext) -> None:
+@router.message(AdminMenuStates.prod_detail, F.text == BTN_EDIT_PRICE, IsAdminFilter())
+async def handle_prod_edit_price(message: Message, state: FSMContext) -> None:
+    data = await state.get_data()
     await state.set_state(AdminProductStates.waiting_edit_value)
-    await state.update_data(edit_product_id=callback_data.product_id, edit_field="price")
-    await callback.answer()
-    if isinstance(callback.message, Message):
-        await callback.message.answer(
-            "💰 قیمت جدید محصول را با یکی از این قالب‌ها بفرستید:\n"
-            "• ثابت به تومان: <code>250000</code>\n"
-            "• دلاری خودکار: <code>20 usd</code>\n"
-            "• تونی خودکار: <code>1.5 ton</code>"
-        )
+    await state.update_data(edit_product_id=int(data.get("adm_product_id", 0) or 0), edit_field="price")
+    await message.answer(
+        "💰 قیمت جدید محصول را با یکی از این قالب‌ها بفرستید:\n"
+        "• ثابت به تومان: <code>250000</code>\n"
+        "• دلاری خودکار: <code>20 usd</code>\n"
+        "• تونی خودکار: <code>1.5 ton</code>",
+        reply_markup=get_cancel_keyboard(),
+    )
 
 
-@router.callback_query(AdminProdCB.filter(F.action == "edit_mode"), IsAdminFilter())
-async def cb_prod_edit_mode(callback: CallbackQuery, callback_data: AdminProdCB, state: FSMContext) -> None:
-    await state.update_data(edit_product_id=callback_data.product_id)
-    await callback.answer()
-    if isinstance(callback.message, Message):
-        await callback.message.edit_text(
-            "🚚 حالت تحویل جدید را برای این محصول انتخاب کنید:",
-            reply_markup=get_admin_pick_delivery_mode_keyboard(prefix_action="edit_dmode"),
-        )
+@router.message(AdminMenuStates.prod_detail, F.text == BTN_EDIT_MODE, IsAdminFilter())
+async def handle_prod_edit_mode(message: Message, state: FSMContext) -> None:
+    data = await state.get_data()
+    await state.set_state(AdminMenuStates.prod_edit_mode)
+    await state.update_data(edit_product_id=int(data.get("adm_product_id", 0) or 0))
+    await message.answer(
+        "🚚 حالت تحویل جدید را انتخاب کنید:",
+        reply_markup=get_admin_pick_delivery_mode_keyboard(),
+    )
 
 
-@router.callback_query(AdminPickCB.filter(F.kind == "edit_dmode"), IsAdminFilter())
-async def cb_prod_apply_edit_mode(
-    callback: CallbackQuery,
-    callback_data: AdminPickCB,
-    state: FSMContext,
-    db: Database,
-) -> None:
+@router.message(AdminMenuStates.prod_detail, F.text == BTN_ADM_FILL_STOCK, IsAdminFilter())
+async def handle_prod_fill_stock(message: Message, state: FSMContext, db: Database) -> None:
+    data = await state.get_data()
+    product_id = int(data.get("adm_product_id", 0) or 0)
+    product = await db.get_product(product_id)
+    if product is None:
+        return
+    qty = await db.get_available_stock_count(product.id)
+    await state.set_state(AdminStockStates.waiting_bulk_items)
+    await state.update_data(stock_product_id=product.id)
+    await message.answer(
+        f"📥 <b>شارژ انبار محصول: {escape_html(product.name)}</b>\n"
+        f"موجودی فعلی: <b>{to_persian_digits(qty)} عدد</b>\n\n"
+        "اکانت‌ها یا کدها را در یک پیام ارسال کنید (<b>هر خط یک آیتم</b>):",
+        reply_markup=get_cancel_keyboard(),
+    )
+
+
+@router.message(AdminMenuStates.prod_edit_mode, F.text == BTN_CANCEL, IsAdminFilter())
+async def handle_prod_edit_mode_cancel(message: Message, state: FSMContext, db: Database) -> None:
+    data = await state.get_data()
+    product = await db.get_product(int(data.get("edit_product_id", 0) or 0))
+    if product:
+        await _show_prod_detail(message, state, db, product)
+    else:
+        await _show_prods_list(message, state, db)
+
+
+@router.message(AdminMenuStates.prod_edit_mode, F.text, IsAdminFilter())
+async def handle_prod_apply_edit_mode(message: Message, state: FSMContext, db: Database) -> None:
+    if not message.text:
+        return
+    mode_val = DELIVERY_MODE_CHOICE_MAP.get(message.text.strip())
+    if not mode_val:
+        await message.answer("لطفاً یکی از حالت‌های پایین را انتخاب کنید.")
+        return
     data = await state.get_data()
     product_id = int(data.get("edit_product_id", 0) or 0)
-    await state.clear()
-    if product_id <= 0:
-        await callback.answer("محصول پیدا نشد.", show_alert=True)
-        return
-    product = await db.update_product_field(product_id, "delivery_mode", callback_data.value)
+    product = await db.update_product_field(product_id, "delivery_mode", mode_val)
     if product is None:
-        await callback.answer("محصول پیدا نشد.", show_alert=True)
+        await _show_prods_list(message, state, db)
         return
-    cat = await db.get_category(product.category_id)
-    stock_qty = await db.get_available_stock_count(product.id) if product.delivery_mode == DeliveryMode.AUTO_STOCK else None
-    await callback.answer("حالت تحویل با موفقیت تغییر کرد.")
-    if isinstance(callback.message, Message):
-        await callback.message.edit_text(
-            _format_admin_product_detail(product, cat.name if cat else "نامشخص", stock_qty),
-            reply_markup=get_admin_product_detail_keyboard(product),
-        )
+    await _show_prod_detail(message, state, db, product, prefix="✅ حالت تحویل با موفقیت تغییر کرد.")
 
 
-@router.message(AdminProductStates.waiting_edit_value, IsAdminFilter(), F.text)
+@router.message(AdminProductStates.waiting_edit_value, F.text == BTN_CANCEL, IsAdminFilter())
+async def handle_prod_edit_cancel(message: Message, state: FSMContext, db: Database) -> None:
+    data = await state.get_data()
+    product = await db.get_product(int(data.get("edit_product_id", 0) or 0))
+    if product:
+        await _show_prod_detail(message, state, db, product)
+    else:
+        await _show_prods_list(message, state, db)
+
+
+@router.message(AdminProductStates.waiting_edit_value, F.text, IsAdminFilter())
 async def handle_prod_edit_value(message: Message, state: FSMContext, db: Database) -> None:
     if not message.text:
         return
@@ -337,86 +406,99 @@ async def handle_prod_edit_value(message: Message, state: FSMContext, db: Databa
     else:
         product = await db.update_product_field(product_id, str(field), raw)
 
-    await state.clear()
     if product is None:
-        await message.answer("محصول پیدا نشد.")
+        await _show_prods_list(message, state, db)
         return
-
-    cat = await db.get_category(product.category_id)
-    stock_qty = await db.get_available_stock_count(product.id) if product.delivery_mode == DeliveryMode.AUTO_STOCK else None
-    await message.answer(
-        "✅ تغییرات با موفقیت ذخیره شد.\n\n"
-        + _format_admin_product_detail(product, cat.name if cat else "نامشخص", stock_qty),
-        reply_markup=get_admin_product_detail_keyboard(product),
-    )
+    await _show_prod_detail(message, state, db, product, prefix="✅ تغییرات با موفقیت ذخیره شد.")
 
 
 # ---------- ویزارد گام‌به‌گام افزودن محصول جدید ----------
 
-@router.callback_query(AdminProdCB.filter(F.action == "add"), IsAdminFilter())
-async def cb_prod_add_start(callback: CallbackQuery, state: FSMContext, db: Database) -> None:
+@router.message(StateFilter(AdminMenuStates.catalog_menu, AdminMenuStates.prods_list), F.text == BTN_PROD_ADD, IsAdminFilter())
+async def handle_prod_add_start(message: Message, state: FSMContext, db: Database) -> None:
     cats = await db.get_all_categories()
     if not cats:
-        await callback.answer("ابتدا حداقل یک دسته‌بندی ایجاد کنید.", show_alert=True)
+        await message.answer("ابتدا حداقل یک دسته‌بندی ایجاد کنید.", reply_markup=get_admin_catalog_menu_keyboard())
         return
-    await state.clear()
+    markup, cat_map = get_admin_pick_category_keyboard(cats)
     await state.set_state(AdminProductStates.waiting_category)
-    await callback.answer()
-    if isinstance(callback.message, Message):
-        await callback.message.edit_text(
-            "➕ <b>افزودن محصول جدید (گام ۱ از ۸)</b>\nدسته‌بندی محصول را انتخاب کنید:",
-            reply_markup=get_admin_pick_category_keyboard(cats),
-        )
+    await state.update_data(wiz_cat_map=cat_map)
+    await message.answer("➕ <b>افزودن محصول جدید (گام ۱ از ۸)</b>\nدسته‌بندی محصول را انتخاب کنید:", reply_markup=markup)
 
 
-@router.callback_query(AdminProductStates.waiting_category, AdminPickCB.filter(F.kind == "cat"), IsAdminFilter())
-async def cb_prod_pick_cat(callback: CallbackQuery, callback_data: AdminPickCB, state: FSMContext) -> None:
-    await state.update_data(category_id=int(callback_data.value))
+@router.message(
+    StateFilter(
+        AdminProductStates.waiting_category,
+        AdminProductStates.waiting_name,
+        AdminProductStates.waiting_description,
+        AdminProductStates.waiting_pricing_type,
+        AdminProductStates.waiting_price_value,
+        AdminProductStates.waiting_product_type,
+        AdminProductStates.waiting_required_input,
+        AdminProductStates.waiting_delivery_mode,
+        AdminProductStates.waiting_delivery_value,
+    ),
+    F.text == BTN_CANCEL,
+    IsAdminFilter(),
+)
+async def handle_prod_wizard_cancel(message: Message, state: FSMContext) -> None:
+    await _show_catalog_menu(message, state)
+
+
+@router.message(AdminProductStates.waiting_category, F.text, IsAdminFilter())
+async def handle_prod_pick_cat(message: Message, state: FSMContext) -> None:
+    if not message.text:
+        return
+    data = await state.get_data()
+    cat_map: dict[str, int] = data.get("wiz_cat_map") or {}
+    cat_id = cat_map.get(message.text.strip())
+    if not cat_id:
+        await message.answer("لطفاً یکی از دسته‌بندی‌های پایین را انتخاب کنید.")
+        return
+    await state.update_data(category_id=int(cat_id))
     await state.set_state(AdminProductStates.waiting_name)
-    await callback.answer()
-    if isinstance(callback.message, Message):
-        await callback.message.answer("➕ <b>گام ۲ از ۸:</b> نام محصول را ارسال کنید:")
+    await message.answer("➕ <b>گام ۲ از ۸:</b> نام محصول را ارسال کنید:", reply_markup=get_cancel_keyboard())
 
 
-@router.message(AdminProductStates.waiting_name, IsAdminFilter(), F.text)
+@router.message(AdminProductStates.waiting_name, F.text, IsAdminFilter())
 async def handle_prod_name(message: Message, state: FSMContext) -> None:
     if not message.text or len(message.text.strip()) < 2:
         await message.answer("⚠️ نام محصول حداقل باید ۲ کاراکتر باشد.")
         return
     await state.update_data(name=message.text.strip())
     await state.set_state(AdminProductStates.waiting_description)
-    await message.answer("➕ <b>گام ۳ از ۸:</b> توضیحات کامل محصول را ارسال کنید:")
+    await message.answer("➕ <b>گام ۳ از ۸:</b> توضیحات کامل محصول را ارسال کنید:", reply_markup=get_cancel_keyboard())
 
 
-@router.message(AdminProductStates.waiting_description, IsAdminFilter(), F.text)
+@router.message(AdminProductStates.waiting_description, F.text, IsAdminFilter())
 async def handle_prod_desc(message: Message, state: FSMContext) -> None:
     if not message.text or len(message.text.strip()) < 3:
         await message.answer("⚠️ لطفاً توضیحات محصول را ارسال کنید.")
         return
     await state.update_data(description=message.text.strip())
     await state.set_state(AdminProductStates.waiting_pricing_type)
-    await message.answer(
-        "➕ <b>گام ۴ از ۸:</b> نوع قیمت‌گذاری را انتخاب کنید:",
-        reply_markup=get_admin_pick_pricing_keyboard(),
-    )
+    await message.answer("➕ <b>گام ۴ از ۸:</b> نوع قیمت‌گذاری را انتخاب کنید:", reply_markup=get_admin_pick_pricing_keyboard())
 
 
-@router.callback_query(AdminProductStates.waiting_pricing_type, AdminPickCB.filter(F.kind == "pricing"), IsAdminFilter())
-async def cb_prod_pick_pricing(callback: CallbackQuery, callback_data: AdminPickCB, state: FSMContext) -> None:
-    pricing_type = callback_data.value
+@router.message(AdminProductStates.waiting_pricing_type, F.text, IsAdminFilter())
+async def handle_prod_pick_pricing(message: Message, state: FSMContext) -> None:
+    if not message.text:
+        return
+    pricing_type = PRICING_CHOICE_MAP.get(message.text.strip())
+    if not pricing_type:
+        await message.answer("لطفاً یکی از گزینه‌های پایین را انتخاب کنید.")
+        return
     await state.update_data(pricing_type=pricing_type)
     await state.set_state(AdminProductStates.waiting_price_value)
-    await callback.answer()
     prompts = {
         "fixed": "مبلغ ثابت محصول را به <b>تومان</b> بفرستید (مثلاً <code>250000</code>):",
         "usd": "قیمت پایه محصول را به <b>دلار (USD)</b> بفرستید (مثلاً <code>20</code>):",
         "ton": "قیمت پایه محصول را به <b>تون (TON)</b> بفرستید (مثلاً <code>1.5</code>):",
     }
-    if isinstance(callback.message, Message):
-        await callback.message.answer(f"➕ <b>گام ۵ از ۸:</b> {prompts[pricing_type]}")
+    await message.answer(f"➕ <b>گام ۵ از ۸:</b> {prompts[pricing_type]}", reply_markup=get_cancel_keyboard())
 
 
-@router.message(AdminProductStates.waiting_price_value, IsAdminFilter(), F.text)
+@router.message(AdminProductStates.waiting_price_value, F.text, IsAdminFilter())
 async def handle_prod_price_value(message: Message, state: FSMContext) -> None:
     if not message.text:
         return
@@ -428,96 +510,85 @@ async def handle_prod_price_value(message: Message, state: FSMContext) -> None:
     except ValueError:
         await message.answer("⚠️ لطفاً فقط یک عدد مثبت معتبر ارسال کنید.")
         return
-
     await state.update_data(price_value=value)
     await state.set_state(AdminProductStates.waiting_product_type)
+    await message.answer("➕ <b>گام ۶ از ۸:</b> نوع محصول را انتخاب کنید:", reply_markup=get_admin_pick_product_type_keyboard())
+
+
+@router.message(AdminProductStates.waiting_product_type, F.text, IsAdminFilter())
+async def handle_prod_pick_ptype(message: Message, state: FSMContext) -> None:
+    if not message.text:
+        return
+    ptype = PRODUCT_TYPE_CHOICE_MAP.get(message.text.strip())
+    if not ptype:
+        await message.answer("لطفاً یکی از گزینه‌های پایین را انتخاب کنید.")
+        return
+    await state.update_data(product_type=ptype)
+    await state.set_state(AdminProductStates.waiting_required_input)
     await message.answer(
-        "➕ <b>گام ۶ از ۸:</b> نوع محصول را انتخاب کنید:",
-        reply_markup=get_admin_pick_product_type_keyboard(),
+        "➕ <b>گام ۷ از ۸:</b> چه اطلاعاتی از مشتری در هنگام خرید گرفته شود؟",
+        reply_markup=get_admin_pick_required_input_keyboard(),
     )
 
 
-@router.callback_query(AdminProductStates.waiting_product_type, AdminPickCB.filter(F.kind == "ptype"), IsAdminFilter())
-async def cb_prod_pick_ptype(callback: CallbackQuery, callback_data: AdminPickCB, state: FSMContext) -> None:
-    await state.update_data(product_type=callback_data.value)
-    await state.set_state(AdminProductStates.waiting_required_input)
-    await callback.answer()
-    if isinstance(callback.message, Message):
-        await callback.message.answer(
-            "➕ <b>گام ۷ از ۸:</b> چه اطلاعاتی از مشتری در هنگام خرید گرفته شود؟",
-            reply_markup=get_admin_pick_required_input_keyboard(),
-        )
-
-
-@router.callback_query(AdminProductStates.waiting_required_input, AdminPickCB.filter(F.kind == "req"), IsAdminFilter())
-async def cb_prod_pick_req(callback: CallbackQuery, callback_data: AdminPickCB, state: FSMContext) -> None:
-    await state.update_data(requires_input=callback_data.value)
+@router.message(AdminProductStates.waiting_required_input, F.text, IsAdminFilter())
+async def handle_prod_pick_req(message: Message, state: FSMContext) -> None:
+    if not message.text:
+        return
+    req = REQ_INPUT_CHOICE_MAP.get(message.text.strip())
+    if not req:
+        await message.answer("لطفاً یکی از گزینه‌های پایین را انتخاب کنید.")
+        return
+    await state.update_data(requires_input=req)
     await state.set_state(AdminProductStates.waiting_delivery_mode)
-    await callback.answer()
-    if isinstance(callback.message, Message):
-        await callback.message.answer(
-            "➕ <b>گام ۸ از ۸:</b> حالت تحویل محصول پس از تأیید سفارش چیست؟",
-            reply_markup=get_admin_pick_delivery_mode_keyboard(prefix_action="dmode"),
-        )
+    await message.answer(
+        "➕ <b>گام ۸ از ۸:</b> حالت تحویل محصول پس از تأیید سفارش چیست؟",
+        reply_markup=get_admin_pick_delivery_mode_keyboard(),
+    )
 
 
-async def _commit_new_product(message_or_cb_msg: Message, state: FSMContext, db: Database, delivery_value: int | None) -> None:
+async def _commit_new_product(message: Message, state: FSMContext, db: Database, delivery_value: int | None) -> None:
     data = await state.get_data()
     pricing_type = data["pricing_type"]
     price_val = float(data["price_value"])
-
-    base_usd = price_val if pricing_type == "usd" else None
-    base_ton = price_val if pricing_type == "ton" else None
-    fixed_toman = int(price_val) if pricing_type == "fixed" else 0
 
     product = await db.create_product(
         category_id=int(data["category_id"]),
         name=str(data["name"]),
         description=str(data["description"]),
-        price_toman=fixed_toman,
+        price_toman=int(price_val) if pricing_type == "fixed" else 0,
         product_type=ProductType(str(data["product_type"])),
         requires_input=str(data["requires_input"]),
-        base_price_usd=base_usd,
-        base_price_ton=base_ton,
+        base_price_usd=price_val if pricing_type == "usd" else None,
+        base_price_ton=price_val if pricing_type == "ton" else None,
         delivery_mode=DeliveryMode(str(data["delivery_mode"])),
         delivery_value=delivery_value,
     )
-    await state.clear()
-    cat = await db.get_category(product.category_id)
-    stock_qty = 0 if product.delivery_mode == DeliveryMode.AUTO_STOCK else None
-    await message_or_cb_msg.answer(
-        "✅ <b>محصول جدید با موفقیت ثبت شد!</b>\n\n"
-        + _format_admin_product_detail(product, cat.name if cat else "نامشخص", stock_qty),
-        reply_markup=get_admin_product_detail_keyboard(product),
-    )
+    await _show_prod_detail(message, state, db, product, prefix="✅ <b>محصول جدید با موفقیت ثبت شد!</b>")
 
 
-@router.callback_query(AdminProductStates.waiting_delivery_mode, AdminPickCB.filter(F.kind == "dmode"), IsAdminFilter())
-async def cb_prod_pick_dmode(
-    callback: CallbackQuery,
-    callback_data: AdminPickCB,
-    state: FSMContext,
-    db: Database,
-) -> None:
-    delivery_mode = callback_data.value
-    await state.update_data(delivery_mode=delivery_mode)
-    await callback.answer()
-    if not isinstance(callback.message, Message):
+@router.message(AdminProductStates.waiting_delivery_mode, F.text, IsAdminFilter())
+async def handle_prod_pick_dmode(message: Message, state: FSMContext, db: Database) -> None:
+    if not message.text:
         return
-
-    if delivery_mode == DeliveryMode.API_FRAGMENT.value:
+    dmode = DELIVERY_MODE_CHOICE_MAP.get(message.text.strip())
+    if not dmode:
+        await message.answer("لطفاً یکی از حالت‌های پایین را انتخاب کنید.")
+        return
+    await state.update_data(delivery_mode=dmode)
+    if dmode == DeliveryMode.API_FRAGMENT.value:
         await state.set_state(AdminProductStates.waiting_delivery_value)
-        await callback.message.answer(
+        await message.answer(
             "🔢 مقدار تحویل API را وارد کنید:\n"
             "• برای استارز: تعداد استارز (مثلاً <code>100</code> یا <code>500</code>)\n"
-            "• برای تلگرام پرمیوم: تعداد ماه (<code>3</code>، <code>6</code> یا <code>12</code>)"
+            "• برای تلگرام پرمیوم: تعداد ماه (<code>3</code>، <code>6</code> یا <code>12</code>)",
+            reply_markup=get_cancel_keyboard(),
         )
         return
+    await _commit_new_product(message, state, db, delivery_value=None)
 
-    await _commit_new_product(callback.message, state, db, delivery_value=None)
 
-
-@router.message(AdminProductStates.waiting_delivery_value, IsAdminFilter(), F.text)
+@router.message(AdminProductStates.waiting_delivery_value, F.text, IsAdminFilter())
 async def handle_prod_delivery_value(message: Message, state: FSMContext, db: Database) -> None:
     if not message.text or not message.text.strip().isdigit():
         await message.answer("⚠️ لطفاً یک عدد صحیح مثبت وارد کنید (مثل 100 یا 3).")
@@ -531,70 +602,70 @@ async def handle_prod_delivery_value(message: Message, state: FSMContext, db: Da
 
 # ---------- مدیریت انبار خودکار (Bulk Auto-Stock) ----------
 
-@router.callback_query(AdminCB.filter(F.action == "stock"), IsAdminFilter(), StateFilter("*"))
-async def cb_stock_list(callback: CallbackQuery, state: FSMContext, db: Database) -> None:
-    await state.clear()
+@router.message(AdminMenuStates.home, F.text == BTN_ADM_STOCK, IsAdminFilter())
+async def handle_stock_list(message: Message, state: FSMContext, db: Database) -> None:
     products = await db.get_all_products(delivery_mode=DeliveryMode.AUTO_STOCK)
-    stock_map = await db.get_stock_counts_map()
-    await callback.answer()
-    if not isinstance(callback.message, Message):
-        return
-
     if not products:
-        await callback.message.edit_text(
+        await message.answer(
             "📥 <b>مدیریت انبار (موجودی اکانت)</b>\n\n"
             "فعلاً هیچ محصولی روی حالت «⚡ تحویل آنی از انبار» تنظیم نشده است.\n"
             "از بخش «محصولات و دسته‌ها» حالت تحویل محصول مورد نظر را تغییر دهید.",
             reply_markup=get_admin_back_home_keyboard(),
         )
         return
-
-    await callback.message.edit_text(
+    stock_map = await db.get_stock_counts_map()
+    markup, prod_map = get_admin_stock_keyboard(products, stock_map)
+    await state.set_state(AdminMenuStates.stock_list)
+    await state.update_data(adm_stock_map=prod_map)
+    await message.answer(
         "📥 <b>مدیریت انبار خودکار</b>\n\n"
-        "روی هر محصول بزنید تا اکانت‌ها یا کدهای جدید را به‌صورت دسته‌جمعی (هر خط یک مورد) وارد کنید:",
-        reply_markup=get_admin_stock_keyboard(products, stock_map),
+        "یک محصول را از پایین انتخاب کنید تا اکانت‌ها یا کدهای جدید را به‌صورت دسته‌جمعی (هر خط یک مورد) وارد کنید 👇",
+        reply_markup=markup,
     )
 
 
-@router.callback_query(AdminStockCB.filter(F.action == "add"), IsAdminFilter())
-async def cb_stock_add_start(
-    callback: CallbackQuery,
-    callback_data: AdminStockCB,
-    state: FSMContext,
-    db: Database,
-) -> None:
-    product = await db.get_product(callback_data.product_id)
-    if product is None:
-        await callback.answer("محصول پیدا نشد.", show_alert=True)
+@router.message(AdminMenuStates.stock_list, F.text, IsAdminFilter())
+async def handle_stock_pick(message: Message, state: FSMContext, db: Database) -> None:
+    if not message.text:
         return
-    current_qty = await db.get_available_stock_count(product.id)
+    data = await state.get_data()
+    prod_map: dict[str, int] = data.get("adm_stock_map") or {}
+    prod_id = prod_map.get(message.text.strip())
+    if not prod_id:
+        await message.answer("لطفاً یکی از محصولات پایین را انتخاب کنید.")
+        return
+    product = await db.get_product(int(prod_id))
+    if product is None:
+        return
+    qty = await db.get_available_stock_count(product.id)
     await state.set_state(AdminStockStates.waiting_bulk_items)
     await state.update_data(stock_product_id=product.id)
-    await callback.answer()
-    if isinstance(callback.message, Message):
-        await callback.message.answer(
-            f"📥 <b>شارژ انبار محصول: {escape_html(product.name)}</b>\n"
-            f"موجودی فعلی: <b>{to_persian_digits(current_qty)} عدد</b>\n\n"
-            "اکانت‌ها یا کدها را در یک پیام ارسال کنید (<b>هر خط یک آیتم</b>):\n"
-            "<code>user1@mail.com:pass1\nuser2@mail.com:pass2</code>\n\n"
-            "<i>(برای انصراف /admin را بزنید.)</i>"
-        )
+    await message.answer(
+        f"📥 <b>شارژ انبار محصول: {escape_html(product.name)}</b>\n"
+        f"موجودی فعلی: <b>{to_persian_digits(qty)} عدد</b>\n\n"
+        "اکانت‌ها یا کدها را در یک پیام ارسال کنید (<b>هر خط یک آیتم</b>):\n"
+        "<code>user1@mail.com:pass1\nuser2@mail.com:pass2</code>",
+        reply_markup=get_cancel_keyboard(),
+    )
 
 
-@router.message(AdminStockStates.waiting_bulk_items, IsAdminFilter(), F.text)
+@router.message(AdminStockStates.waiting_bulk_items, F.text == BTN_CANCEL, IsAdminFilter())
+async def handle_stock_cancel(message: Message, state: FSMContext) -> None:
+    await state.set_state(AdminMenuStates.home)
+    await message.answer("↩️ عملیات شارژ انبار لغو شد.", reply_markup=get_admin_back_home_keyboard())
+
+
+@router.message(AdminStockStates.waiting_bulk_items, F.text, IsAdminFilter())
 async def handle_stock_bulk_items(message: Message, state: FSMContext, db: Database) -> None:
     if not message.text:
         return
     data = await state.get_data()
     product_id = int(data.get("stock_product_id", 0) or 0)
-    lines = message.text.splitlines()
-    added_count = await db.add_bulk_stock_items(product_id, lines)
-    await state.clear()
-
+    added_count = await db.add_bulk_stock_items(product_id, message.text.splitlines())
+    await state.set_state(AdminMenuStates.home)
     if added_count == 0:
         await message.answer("⚠️ هیچ خط معتبری برای افزودن پیدا نشد.", reply_markup=get_admin_back_home_keyboard())
         return
-
     new_qty = await db.get_available_stock_count(product_id)
     product = await db.get_product(product_id)
     prod_name = escape_html(product.name) if product else ""

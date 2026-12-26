@@ -1,4 +1,4 @@
-"""میان‌افزار جوین اجباری کانال (قابل تنظیم و خاموش/روشن‌کردن از پنل ادمین)."""
+"""میان‌افزار جوین اجباری کانال با دکمه پایین صفحه (بدون دکمه شیشه‌ای)."""
 
 from __future__ import annotations
 
@@ -8,11 +8,11 @@ from typing import Any, Awaitable, Callable
 from aiogram import BaseMiddleware, Bot
 from aiogram.enums import ChatMemberStatus
 from aiogram.exceptions import TelegramAPIError
-from aiogram.types import CallbackQuery, InlineKeyboardMarkup, Message, TelegramObject
+from aiogram.types import Message, TelegramObject
 
 from config import Config
 from database.db import Database
-from utils.buttons import build_inline_button
+from keyboards.reply import BTN_FORCE_JOIN_CHECK, get_force_join_keyboard
 from utils.formatting import escape_html, format_toman
 
 logger = logging.getLogger("roobah_market.force_join")
@@ -22,14 +22,6 @@ _MEMBER_OK_STATUSES = {
     ChatMemberStatus.ADMINISTRATOR,
     ChatMemberStatus.CREATOR,
 }
-
-
-def build_force_join_keyboard(channel_link: str) -> InlineKeyboardMarkup:
-    rows = []
-    if channel_link:
-        rows.append([build_inline_button(text="📢 عضویت در کانال", url=channel_link, style="primary")])
-    rows.append([build_inline_button(text="✅ عضو شدم (بررسی مجدد)", callback_data="fj:check", style="success")])
-    return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
 async def is_user_channel_member(bot: Bot, channel: str, user_id: int) -> bool:
@@ -55,7 +47,10 @@ class ForceJoinMiddleware(BaseMiddleware):
         event: TelegramObject,
         data: dict[str, Any],
     ) -> Any:
-        user = getattr(event, "from_user", None)
+        if not isinstance(event, Message):
+            return await handler(event, data)
+
+        user = event.from_user
         config: Config | None = data.get("config")
         db: Database | None = data.get("db")
         bot: Bot | None = data.get("bot")
@@ -67,17 +62,16 @@ class ForceJoinMiddleware(BaseMiddleware):
         if user.id in config.admin_ids:
             return await handler(event, data)
 
-        # اجازه پردازش دکمه بررسی عضویت
-        if isinstance(event, CallbackQuery) and event.data == "fj:check":
+        # اجازه پردازش دکمه بررسی عضویت پایین صفحه
+        if event.text and event.text.strip() == BTN_FORCE_JOIN_CHECK:
             return await handler(event, data)
 
         fj = await db.get_force_join_settings()
         if not fj["enabled"] or not fj["channel"]:
             return await handler(event, data)
 
-        # اجازه اجرای /start برای ذخیره لینک دعوت (referral) حتی قبل از عضویت
-        if isinstance(event, Message) and event.text and event.text.startswith("/start"):
-            # کاربر جدید ابتدا ثبت‌نام شود تا لینک دعوتش نسوزد، سپس پیام عضویت نمایش یابد
+        # ثبت‌نام /start همراه با لینک دعوت حتی قبل از عضویت تا هدیه دعوت نسوزد
+        if event.text and event.text.startswith("/start"):
             parts = event.text.split(maxsplit=1)
             ref_id = None
             if len(parts) > 1 and parts[1].startswith("ref_"):
@@ -103,16 +97,13 @@ class ForceJoinMiddleware(BaseMiddleware):
         if is_member:
             return await handler(event, data)
 
-        markup = build_force_join_keyboard(fj["link"])
+        channel_display = fj["link"] or fj["channel"]
         prompt_text = (
             f"سلام <b>{escape_html(user.full_name or 'دوست عزیز')}</b> عزیز! 👋\n\n"
             f"برای استفاده از فروشگاه <b>{escape_html(config.shop_name)}</b> و اطلاع از تخفیف‌ها، "
-            "لطفاً ابتدا در کانال رسمی ما عضو شوید و سپس دکمه «✅ عضو شدم» را بزنید 👇"
+            "لطفاً ابتدا در کانال رسمی ما عضو شوید:\n\n"
+            f"📢 {escape_html(channel_display)}\n\n"
+            "پس از عضویت، دکمه <b>«✅ عضو شدم (بررسی مجدد)»</b> در پایین صفحه را بزنید 👇"
         )
-        if isinstance(event, Message):
-            await event.answer(prompt_text, reply_markup=markup)
-        elif isinstance(event, CallbackQuery):
-            await event.answer("لطفاً ابتدا در کانال فروشگاه عضو شوید.", show_alert=True)
-            if isinstance(event.message, Message):
-                await event.message.answer(prompt_text, reply_markup=markup)
+        await event.answer(prompt_text, reply_markup=get_force_join_keyboard())
         return None

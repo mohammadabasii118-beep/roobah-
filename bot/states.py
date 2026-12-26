@@ -1,8 +1,14 @@
-"""وضعیت‌های ماشین حالت محدود (FSM) برای فازهای ۲ تا ۵ ربات روباه مارکت."""
+"""وضعیت‌های ماشین حالت محدود (FSM) برای کیبورد پایین صفحه در تمام بخش‌های ربات روباه مارکت."""
 
 from __future__ import annotations
 
 from aiogram.fsm.state import State, StatesGroup
+
+
+class ShopStates(StatesGroup):
+    browsing_categories = State()
+    browsing_products = State()
+    viewing_product = State()
 
 
 class OrderStates(StatesGroup):
@@ -12,8 +18,34 @@ class OrderStates(StatesGroup):
 
 
 class WalletStates(StatesGroup):
+    menu = State()
+    choosing_topup_amount = State()
     waiting_topup_amount = State()
     waiting_topup_receipt = State()
+
+
+class AdminMenuStates(StatesGroup):
+    home = State()
+    orders_list = State()
+    order_detail = State()
+    order_api_retry = State()
+    order_stock_empty = State()
+    topups_list = State()
+    topup_detail = State()
+    catalog_menu = State()
+    cats_list = State()
+    cat_detail = State()
+    prods_list = State()
+    prod_detail = State()
+    prod_edit_mode = State()
+    currency_menu = State()
+    discounts_list = State()
+    stock_list = State()
+    buttons_list = State()
+    button_detail = State()
+    button_style = State()
+    force_join_menu = State()
+    referral_menu = State()
 
 
 class AdminOrderStates(StatesGroup):

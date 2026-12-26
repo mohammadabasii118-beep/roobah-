@@ -1,4 +1,4 @@
-"""نقطه شروع (Entry Point) ربات فروشگاهی تلگرام روباه مارکت — نسخه کامل فاز ۱ تا ۵."""
+"""نقطه شروع (Entry Point) ربات فروشگاهی تلگرام روباه مارکت — فقط کیبورد پایین صفحه."""
 
 from __future__ import annotations
 
@@ -14,25 +14,11 @@ from aiogram.client.session.aiohttp import AiohttpSession
 from aiogram.enums import ParseMode
 from aiogram.filters import Command
 from aiogram.fsm.storage.memory import MemoryStorage
-from aiogram.types import CallbackQuery, Message
+from aiogram.types import Message
 
 from config import load_config, mask_proxy_url
 from database.db import Database
 from handlers import admin, admin_extras, admin_products, admin_settings, order, user, wallet
-from keyboards.inline import (
-    AdminBtnCB,
-    AdminCatCB,
-    AdminCB,
-    AdminCurrCB,
-    AdminDiscCB,
-    AdminFJCB,
-    AdminOrderCB,
-    AdminPickCB,
-    AdminProdCB,
-    AdminRefCB,
-    AdminStockCB,
-    AdminTopUpCB,
-)
 from middlewares.force_join import ForceJoinMiddleware
 from services.backup import backup_scheduler_loop
 from services.fragment_api import FragmentDeliveryService
@@ -69,23 +55,8 @@ def _build_admin_fallback_router() -> Router:
     async def cmd_admin_unauthorized(message: Message) -> None:
         await message.answer(
             "⛔️ شما دسترسی به بخش مدیریت فروشگاه ندارید.\n"
-            "برای خرید و مشاهده محصولات از دکمه فروشگاه استفاده کنید."
+            "برای خرید و مشاهده محصولات از دکمه فروشگاه در پایین صفحه استفاده کنید."
         )
-
-    @fallback.callback_query(AdminCB.filter())
-    @fallback.callback_query(AdminOrderCB.filter())
-    @fallback.callback_query(AdminTopUpCB.filter())
-    @fallback.callback_query(AdminCatCB.filter())
-    @fallback.callback_query(AdminProdCB.filter())
-    @fallback.callback_query(AdminPickCB.filter())
-    @fallback.callback_query(AdminCurrCB.filter())
-    @fallback.callback_query(AdminDiscCB.filter())
-    @fallback.callback_query(AdminStockCB.filter())
-    @fallback.callback_query(AdminBtnCB.filter())
-    @fallback.callback_query(AdminFJCB.filter())
-    @fallback.callback_query(AdminRefCB.filter())
-    async def cb_admin_unauthorized(callback: CallbackQuery) -> None:
-        await callback.answer("شما مجوز انجام این عملیات را ندارید.", show_alert=True)
 
     return fallback
 
@@ -124,10 +95,8 @@ async def main() -> None:
     dp["config"] = config
     dp["fragment_service"] = fragment_service
 
-    # میان‌افزار جوین اجباری کانال (فقط روی کاربران عادی و قابل خاموش/روشن از /admin)
-    fj_middleware = ForceJoinMiddleware()
-    dp.message.middleware(fj_middleware)
-    dp.callback_query.middleware(fj_middleware)
+    # میان‌افزار جوین اجباری کانال (فقط روی پیام کاربران عادی)
+    dp.message.middleware(ForceJoinMiddleware())
 
     dp.include_router(admin.router)
     dp.include_router(admin_products.router)
@@ -142,7 +111,7 @@ async def main() -> None:
 
     try:
         await bot.delete_webhook(drop_pending_updates=True)
-        logger.info("ربات «%s» با موفقیت روشن شد و آماده پاسخگویی است!", config.shop_name)
+        logger.info("ربات «%s» (نسخه دکمه پایین صفحه) با موفقیت روشن شد!", config.shop_name)
         await dp.start_polling(bot, allowed_updates=dp.resolve_used_update_types())
     finally:
         logger.info("در حال خاموش کردن ایمن ربات...")

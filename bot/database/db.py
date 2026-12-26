@@ -724,6 +724,23 @@ class Database:
             raise
         return True, await self.get_topup_request(request_id)
 
+    async def get_pending_topup_requests(self, limit: int = 20) -> list[tuple[TopUpRequest, str]]:
+        """دریافت لیست درخواست‌های شارژ در انتظار تأیید همراه با نام کاربر."""
+        async with self.conn.execute(
+            """
+            SELECT t.id, t.user_id, t.amount_toman, t.receipt_file_id, t.status,
+                   t.admin_note, t.created_at, t.updated_at, u.full_name
+            FROM topup_requests t
+            JOIN users u ON u.user_id = t.user_id
+            WHERE t.status = ?
+            ORDER BY t.id ASC
+            LIMIT ?
+            """,
+            (TopUpStatus.PENDING.value, limit),
+        ) as cursor:
+            rows = await cursor.fetchall()
+            return [(self._row_to_topup(r), str(r["full_name"])) for r in rows]
+
     # ---------- عملیات دسته‌بندی‌ها ----------
 
     @staticmethod

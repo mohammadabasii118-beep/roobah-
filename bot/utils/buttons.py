@@ -1,7 +1,7 @@
-"""مدیریت پویای متن، ایموجی پرمیوم (Custom Emoji) و رنگ دکمه‌های ربات.
+"""مدیریت پویای متن، ایموجی پرمیوم (Custom Emoji) و رنگ دکمه‌های پایین صفحه (Reply Keyboard).
 
 تمام تنظیمات در جدول settings دیتابیس ذخیره می‌شوند و به‌صورت آنی
-بدون نیاز به ریستارت ربات روی دکمه‌ها اعمال می‌شوند.
+بدون نیاز به ریستارت ربات روی دکمه‌های پایین اعمال می‌شوند.
 """
 
 from __future__ import annotations
@@ -11,7 +11,7 @@ import logging
 from dataclasses import dataclass
 from typing import Any
 
-from aiogram.types import InlineKeyboardButton, KeyboardButton
+from aiogram.types import KeyboardButton
 
 logger = logging.getLogger("roobah_market.buttons")
 
@@ -27,24 +27,24 @@ _STYLE_LABELS = {code: label for code, label in SUPPORTED_STYLES}
 
 @dataclass(frozen=True)
 class ButtonMeta:
-    """تعریف پایه هر دکمه قابل ویرایش."""
+    """تعریف پایه هر دکمه قابل ویرایش در کیبورد پایین صفحه."""
 
     key: str
     title: str
     default_text: str
     default_style: str = ""
-    is_reply: bool = False
+    is_reply: bool = True
 
 
 BUTTON_CATALOG: tuple[ButtonMeta, ...] = (
-    ButtonMeta("btn_shop", "دکمه فروشگاه (منوی اصلی)", "🛒 فروشگاه محصولات", "primary", is_reply=True),
-    ButtonMeta("btn_orders", "دکمه سفارش‌های من (منوی اصلی)", "📦 سفارش‌های من", "", is_reply=True),
-    ButtonMeta("btn_wallet", "دکمه کیف پول (منوی اصلی)", "💳 کیف پول / حساب کاربری", "", is_reply=True),
-    ButtonMeta("btn_support", "دکمه پشتیبانی (منوی اصلی)", "🎧 پشتیبانی", "", is_reply=True),
-    ButtonMeta("btn_buy", "دکمه خرید محصول", "🛍 خرید محصول", "success", is_reply=False),
-    ButtonMeta("btn_apply_discount", "دکمه اعمال کد تخفیف", "🎟 اعمال کد تخفیف", "primary", is_reply=False),
-    ButtonMeta("btn_cancel_order", "دکمه لغو سفارش", "❌ لغو سفارش", "danger", is_reply=False),
-    ButtonMeta("btn_out_of_stock", "دکمه محصول ناموجود", "🚫 ناموجود", "", is_reply=False),
+    ButtonMeta("btn_shop", "دکمه فروشگاه (منوی اصلی)", "🛒 فروشگاه محصولات", "primary"),
+    ButtonMeta("btn_orders", "دکمه سفارش‌های من (منوی اصلی)", "📦 سفارش‌های من", ""),
+    ButtonMeta("btn_wallet", "دکمه کیف پول (منوی اصلی)", "💳 کیف پول / حساب کاربری", ""),
+    ButtonMeta("btn_support", "دکمه پشتیبانی (منوی اصلی)", "🎧 پشتیبانی", ""),
+    ButtonMeta("btn_buy", "دکمه خرید محصول", "🛍 خرید محصول", "success"),
+    ButtonMeta("btn_apply_discount", "دکمه اعمال کد تخفیف", "🎟 اعمال کد تخفیف", "primary"),
+    ButtonMeta("btn_cancel_order", "دکمه لغو سفارش", "❌ لغو سفارش", "danger"),
+    ButtonMeta("btn_out_of_stock", "دکمه محصول ناموجود", "🚫 ناموجود", ""),
 )
 
 _META_MAP: dict[str, ButtonMeta] = {m.key: m for m in BUTTON_CATALOG}
@@ -52,8 +52,6 @@ _META_MAP: dict[str, ButtonMeta] = {m.key: m for m in BUTTON_CATALOG}
 # کش سریع در حافظه (همگام با جدول settings)
 _RUNTIME_BUTTONS: dict[str, dict[str, str]] = {}
 
-_HAS_INLINE_EMOJI = "icon_custom_emoji_id" in getattr(InlineKeyboardButton, "model_fields", {})
-_HAS_INLINE_STYLE = "style" in getattr(InlineKeyboardButton, "model_fields", {})
 _HAS_REPLY_EMOJI = "icon_custom_emoji_id" in getattr(KeyboardButton, "model_fields", {})
 _HAS_REPLY_STYLE = "style" in getattr(KeyboardButton, "model_fields", {})
 
@@ -85,7 +83,7 @@ def get_button_text(key: str) -> str:
 
 
 def is_reply_button_match(key: str, incoming_text: str | None) -> bool:
-    """تطبیق متن پیام با متن فعلی یا متن پیش‌فرض دکمه منوی اصلی."""
+    """تطبیق متن پیام با متن فعلی یا متن پیش‌فرض دکمه."""
     if not incoming_text:
         return False
     cleaned = incoming_text.strip()
@@ -143,15 +141,13 @@ def dump_buttons_to_json() -> str:
     return json.dumps(_RUNTIME_BUTTONS, ensure_ascii=False)
 
 
-def build_inline_button(
+def make_reply_button(
     text: str,
-    callback_data: str | None = None,
-    url: str | None = None,
-    button_key: str | None = None,
     style: str = "",
     emoji_id: str = "",
-) -> InlineKeyboardButton:
-    """ساخت ایمن دکمه شیشه‌ای با پشتیبانی از ایموجی پرمیوم و رنگ دکمه."""
+    button_key: str | None = None,
+) -> KeyboardButton:
+    """ساخت ایمن دکمه کیبورد پایین با پشتیبانی از رنگ و ایموجی پرمیوم."""
     final_text = text
     final_style = style
     final_emoji = emoji_id
@@ -163,36 +159,25 @@ def build_inline_button(
         final_emoji = cfg["emoji_id"] if not emoji_id else emoji_id
 
     kwargs: dict[str, Any] = {"text": final_text}
-    if callback_data is not None:
-        kwargs["callback_data"] = callback_data
-    if url is not None:
-        kwargs["url"] = url
-    if final_emoji and _HAS_INLINE_EMOJI:
+    if final_emoji and _HAS_REPLY_EMOJI:
         kwargs["icon_custom_emoji_id"] = final_emoji
-    if final_style and _HAS_INLINE_STYLE:
+    if final_style and _HAS_REPLY_STYLE:
         kwargs["style"] = final_style
 
     try:
-        return InlineKeyboardButton(**kwargs)
+        return KeyboardButton(**kwargs)
     except Exception:
         # بازگشت امن در صورت پشتیبانی نکردن نسخه قدیمی تلگرام/aiogram
         kwargs.pop("icon_custom_emoji_id", None)
         kwargs.pop("style", None)
-        return InlineKeyboardButton(**kwargs)
+        return KeyboardButton(**kwargs)
 
 
 def build_reply_button(button_key: str) -> KeyboardButton:
-    """ساخت ایمن دکمه کیبورد اصلی با پشتیبانی از متن سفارشی، ایموجی پرمیوم و رنگ."""
+    """ساخت ایمن دکمه قابل ویرایش کیبورد پایین بر اساس کلید کاتالوگ."""
     cfg = get_button_config(button_key)
-    kwargs: dict[str, Any] = {"text": cfg["text"]}
-    if cfg["emoji_id"] and _HAS_REPLY_EMOJI:
-        kwargs["icon_custom_emoji_id"] = cfg["emoji_id"]
-    if cfg["style"] and _HAS_REPLY_STYLE:
-        kwargs["style"] = cfg["style"]
-
-    try:
-        return KeyboardButton(**kwargs)
-    except Exception:
-        kwargs.pop("icon_custom_emoji_id", None)
-        kwargs.pop("style", None)
-        return KeyboardButton(**kwargs)
+    return make_reply_button(
+        text=cfg["text"],
+        style=cfg["style"],
+        emoji_id=cfg["emoji_id"],
+    )

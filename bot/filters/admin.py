@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from aiogram.filters import BaseFilter
-from aiogram.types import CallbackQuery, Message
+from aiogram.types import Message
 
 from config import Config
 
@@ -11,7 +11,7 @@ from config import Config
 class IsAdminFilter(BaseFilter):
     """فیلتری که اجازه دسترسی را فقط به شناسه‌های ثبت‌شده در ADMIN_IDS می‌دهد."""
 
-    async def __call__(self, event: Message | CallbackQuery, config: Config) -> bool:
+    async def __call__(self, event: Message, config: Config) -> bool:
         user = event.from_user
         if user is None:
             return False

@@ -1,15 +1,15 @@
-"""ابزارهای کمکی قالب‌بندی متن، اعداد فارسی، اعتبارسنجی و دکمه‌های پویا."""
+"""ابزارهای کمکی قالب‌بندی متن، اعداد فارسی، اعتبارسنجی و دکمه‌های پایین صفحه."""
 
 from .buttons import (
     BUTTON_CATALOG,
     SUPPORTED_STYLES,
-    build_inline_button,
     build_reply_button,
     get_button_config,
     get_button_meta,
     get_button_text,
     get_style_label,
     is_reply_button_match,
+    make_reply_button,
     reset_button_in_memory,
     set_button_config_in_memory,
 )
@@ -31,7 +31,6 @@ __all__ = [
     "PRODUCT_TYPE_LABELS",
     "REQUIRED_INPUT_LABELS",
     "SUPPORTED_STYLES",
-    "build_inline_button",
     "build_reply_button",
     "escape_html",
     "format_toman",
@@ -40,6 +39,7 @@ __all__ = [
     "get_button_text",
     "get_style_label",
     "is_reply_button_match",
+    "make_reply_button",
     "reset_button_in_memory",
     "set_button_config_in_memory",
     "to_persian_digits",
